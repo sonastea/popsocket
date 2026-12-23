@@ -37,6 +37,4 @@ linters:
 # Notes:
 # - Formatting stays with gofumpt (see the format job in CI / make tidy) so
 #   golangci-lint runs linters only.
-# - Keep the pinned versions in sync with:
-#   - .github/workflows/ci.yml (golangci-lint-action "version" input)
-#   - Makefile (GOLANGCI_LINT_VERSION)
+# - The version is pinned in mise.toml, which CI and `make lint/install` read.

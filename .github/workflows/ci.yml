@@ -48,11 +48,19 @@ jobs:
         with:
           go-version: "1.27.x"
 
-      # Keep this version in sync with GOLANGCI_LINT_VERSION in the Makefile.
+      # golangci-lint-action can't read mise.toml itself. Fail if the pin is
+      # missing, since an empty version would make the action pick its own.
+      - name: Read golangci-lint version from mise.toml
+        id: golangci-lint
+        run: |
+          version=$(sed -nE 's/^golangci-lint = "([0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' mise.toml)
+          test -n "$version" || { echo "::error::no golangci-lint version in mise.toml"; exit 1; }
+          echo "version=v$version" >> "$GITHUB_OUTPUT"
+
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.16.0
+          version: ${{ steps.golangci-lint.outputs.version }}
 
   tests:
     name: Run Tests

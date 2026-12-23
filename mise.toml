@@ -1,0 +1,4 @@
+# Project tool versions, overriding the global mise config in this repo.
+[tools]
+# Also read by .github/workflows/ci.yml, which expects an exact x.y.z version.
+golangci-lint = "2.16.0"
