@@ -12,7 +12,7 @@ import (
 
 type SessionStore interface {
 	Find(ctx context.Context, sid string) (Session, error)
-	HasExpired(ctx context.Context, sid string) (bool, error)
+	IsValid(ctx context.Context, sid string, userID int32) (bool, error)
 	UserFromDiscordID(ctx context.Context, discordID string) (int32, error)
 }
 
@@ -82,22 +82,24 @@ func (ss *sessionStore) Find(ctx context.Context, sid string) (Session, error) {
 	return session, nil
 }
 
-// HasExpired queries the database for a session matching the sid
-// and returns a bool and an error indicating the session's expiration status.
-func (ss *sessionStore) HasExpired(ctx context.Context, sid string) (bool, error) {
+// IsValid reports whether the session exists, hasn't expired and
+// belongs to a user that isn't banned.
+func (ss *sessionStore) IsValid(ctx context.Context, sid string, userID int32) (bool, error) {
 	var expiresAt time.Time
+	var banned bool
 
-	query := `SELECT s."expiresAt" FROM "Session" s WHERE s.sid = $1`
-	err := ss.db.QueryRow(ctx, query, sid).Scan(&expiresAt)
+	query := `SELECT s."expiresAt", u.status = 'BANNED'
+		FROM "Session" s JOIN "User" u ON u.id = $2 WHERE s.sid = $1`
+	err := ss.db.QueryRow(ctx, query, sid, userID).Scan(&expiresAt, &banned)
 	if err != nil {
 		if db.IsNoRows(err) {
-			return true, nil // Consider missing session as expired.
+			return false, nil // Consider a missing session or user as invalid.
 		}
 		Logger().Debug(fmt.Sprintf("%+v", err))
 		return false, err
 	}
 
-	return time.Now().After(expiresAt), nil
+	return !banned && time.Now().Before(expiresAt), nil
 }
 
 // UserFromDiscordID finds the client's user id to fulfill the client's id field.

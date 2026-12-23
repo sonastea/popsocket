@@ -320,13 +320,16 @@ func (p *PopSocket) heartbeat(ctx context.Context, client *Client, period time.D
 				return
 			}
 
-			expired, err := p.sessionStore.HasExpired(ctx, client.SID)
+			valid, err := p.sessionStore.IsValid(ctx, client.SID, client.ID())
 			if err != nil {
-				p.LogError("Error checking session expiration:", err)
-				return
+				// Try again on the next heartbeat, stopping here would leave
+				// the connection open without ever checking it again.
+				p.LogError("Error checking session", "error", err)
+				ticker.Reset(period)
+				continue
 			}
-			if expired {
-				p.LogInfo("Session expired", "clientID", client.ID(), "connID", client.ConnID())
+			if !valid {
+				p.LogInfo("Session expired or user banned", "clientID", client.ID(), "connID", client.ConnID())
 				cancel(errors.New("session expired"))
 				return
 			}

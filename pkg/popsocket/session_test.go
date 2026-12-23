@@ -20,8 +20,8 @@ func TestSessionStoreMissingSession(t *testing.T) {
 	if err == nil || err.Error() != SESSION_UNAUTHORIZED {
 		t.Fatalf("Expected unauthorized session, got %v", err)
 	}
-	expired, err := store.HasExpired(ctx, "missing")
-	if err != nil || !expired {
-		t.Fatalf("Expected missing session to be expired, got expired=%v, err=%v", expired, err)
+	valid, err := store.IsValid(ctx, "missing", 1)
+	if err != nil || valid {
+		t.Fatalf("Expected missing session to be invalid, got valid=%v, err=%v", valid, err)
 	}
 }

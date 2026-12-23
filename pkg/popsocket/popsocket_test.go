@@ -8,9 +8,11 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,6 +332,63 @@ func TestServeWs(t *testing.T) {
 	clients = ps.totalClients()
 	if clients != 0 {
 		t.Errorf("Expected 0 clients after closing connection, got %d", clients)
+	}
+}
+
+// TestHeartbeatClosesInvalidSession bans the user of an open connection,
+// after the database was briefly unavailable.
+func TestHeartbeatClosesInvalidSession(t *testing.T) {
+	var checks atomic.Int32
+	store := &MockSessionStore{
+		IsValidFunc: func(context.Context, string, int32) (bool, error) {
+			switch checks.Add(1) {
+			case 1:
+				return false, errors.New("database unavailable")
+			case 2:
+				return true, nil
+			default:
+				return false, nil
+			}
+		},
+	}
+	logger, _ := newTestLogger()
+	p := &PopSocket{
+		logger:            logger,
+		unregister:        make(chan *Client, 1),
+		SessionMiddleware: NewSessionMiddleware(store),
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		client := newClient(r.Context(), "conn", conn)
+		ctx, cancel := context.WithCancelCause(context.Background())
+		go p.messageReceiver(ctx, client, cancel)
+		go p.heartbeat(ctx, client, time.Millisecond, cancel)
+	}))
+	defer server.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, server.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.CloseNow() }()
+
+	if _, _, err := conn.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Fatalf("Expected the server to close the connection, got %v", err)
+	}
+	if got := checks.Load(); got != 3 {
+		t.Errorf("Expected 3 session checks, got %d", got)
+	}
+	select {
+	case <-p.unregister:
+	case <-ctx.Done():
+		t.Error("Expected the client to be unregistered")
 	}
 }
 

@@ -38,6 +38,7 @@ func TestValidateCookie(t *testing.T) {
 
 	t.Run("Valid Cookie and Session With UserID", func(t *testing.T) {
 		mockStore := &MockSessionStore{
+			IsValidFunc: func(context.Context, string, int32) (bool, error) { return true, nil },
 			FindFunc: func(ctx context.Context, sid string) (Session, error) {
 				return Session{
 					SID: expectedSID,
@@ -71,6 +72,7 @@ func TestValidateCookie(t *testing.T) {
 
 	t.Run("Valid Cookie and Session With DiscordID", func(t *testing.T) {
 		mockStore := &MockSessionStore{
+			IsValidFunc: func(context.Context, string, int32) (bool, error) { return true, nil },
 			FindFunc: func(ctx context.Context, sid string) (Session, error) {
 				return Session{
 					SID: expectedSID,
@@ -115,6 +117,32 @@ func TestValidateCookie(t *testing.T) {
 			},
 			UserFromDiscordIDFunc: func(context.Context, string) (int32, error) {
 				return 0, errors.New(SESSION_UNAUTHORIZED)
+			},
+		}
+		sm := NewSessionMiddleware(mockStore)
+		req := httptest.NewRequest("GET", "/", nil)
+		req.AddCookie(&http.Cookie{Name: "connect.sid", Value: cookie})
+		rr := httptest.NewRecorder()
+
+		sm.ValidateCookie(func(http.ResponseWriter, *http.Request) {
+			t.Error("Next handler should not have been called")
+		}).ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("Expected status Unauthorized, got %v", rr.Code)
+		}
+	})
+
+	t.Run("Banned user", func(t *testing.T) {
+		mockStore := &MockSessionStore{
+			FindFunc: func(context.Context, string) (Session, error) {
+				return Session{Data: SessionData{Passport: Passport{User: User{ID: expectedUserID}}}}, nil
+			},
+			IsValidFunc: func(_ context.Context, sid string, userID int32) (bool, error) {
+				if sid != expectedSID || userID != expectedUserID {
+					t.Errorf("Checked session %q of user %d", sid, userID)
+				}
+				return false, nil
 			},
 		}
 		sm := NewSessionMiddleware(mockStore)

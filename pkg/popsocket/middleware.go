@@ -52,7 +52,14 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		}
 
 		ctx = sm.bindToContext(ctx, session, sid)
-		if _, ok := ctx.Value(USER_ID_KEY).(int32); !ok {
+		userID, ok := ctx.Value(USER_ID_KEY).(int32)
+		if !ok {
+			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
+			return
+		}
+
+		// Rejects banned users, their session can still exist.
+		if valid, err := sm.sessionStore.IsValid(ctx, sid, userID); err != nil || !valid {
 			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
 			return
 		}
