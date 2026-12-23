@@ -105,7 +105,7 @@ func (ss *sessionStore) HasExpired(ctx context.Context, sid string) (bool, error
 // Therefore, we use client.ID() because their userID should always be present.
 func (ss *sessionStore) UserFromDiscordID(ctx context.Context, discordID string) (int32, error) {
 	var userID int32
-	query := `SELECT id FROM "DiscordUser" WHERE "discordId" = $1`
+	query := `SELECT "userId" FROM "DiscordUser" WHERE "discordId" = $1`
 
 	err := ss.db.QueryRow(ctx, query, discordID).Scan(&userID)
 	if err != nil {

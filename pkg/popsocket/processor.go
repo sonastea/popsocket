@@ -49,11 +49,13 @@ func (p *PopSocket) handleMessages(ctx context.Context, client client, recv []by
 		p.processEventMessage(ctx, client, parsed.EventMessage)
 		eventMessagePool.Put(parsed.EventMessage)
 	case RegularMessageType:
-		p.handleRegularMessage(ctx, parsed)
+		p.handleRegularMessage(ctx, client, parsed)
 	}
 }
 
-func (p *PopSocket) handleRegularMessage(ctx context.Context, parsed *ParsedMessage) {
+func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, parsed *ParsedMessage) {
+	// Never trust the sender in the message, it could be anyone.
+	parsed.Message.From = client.ID()
 	sanitizeCreatedAt(parsed.Message)
 	staleConvo := sanitizeConvid(parsed.Message)
 	if staleConvo {

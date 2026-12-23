@@ -99,6 +99,32 @@ func TestHandleMessages(t *testing.T) {
 	})
 }
 
+type mockMessageStore struct {
+	MessageStore
+	saved *ipc.Message
+}
+
+func (m *mockMessageStore) Save(_ context.Context, msg *ipc.Message) (*ipc.Message, error) {
+	m.saved = msg
+	return msg, nil
+}
+
+func TestHandleMessagesIgnoresClaimedSender(t *testing.T) {
+	logger, _ := newTestLogger()
+	store := &mockMessageStore{}
+	p := &PopSocket{logger: logger, MessageService: NewMessageService(store)}
+
+	content := "hi"
+	send, _ := proto.Marshal(&ipc.Message{
+		Convid: "foo-bar", From: 1, To: 2, Content: &content, CreatedAt: time.Now().Format(time.RFC3339),
+	})
+	p.handleMessages(t.Context(), &Client{UserID: 3}, send)
+
+	if store.saved.GetFrom() != 3 {
+		t.Fatalf("Expected message from the connected user 3, got %d", store.saved.GetFrom())
+	}
+}
+
 func TestWriteEventMessage(t *testing.T) {
 	p := &PopSocket{}
 	c := mock_client.New("1", 1, "1")

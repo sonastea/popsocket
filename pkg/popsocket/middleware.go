@@ -52,6 +52,11 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		}
 
 		ctx = sm.bindToContext(ctx, session, sid)
+		if _, ok := ctx.Value(USER_ID_KEY).(int32); !ok {
+			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
+			return
+		}
+
 		next(w, r.WithContext(ctx))
 	}
 }

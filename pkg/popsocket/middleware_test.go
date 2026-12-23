@@ -108,6 +108,29 @@ func TestValidateCookie(t *testing.T) {
 		handler.ServeHTTP(rr, req)
 	})
 
+	t.Run("Discord user without an account", func(t *testing.T) {
+		mockStore := &MockSessionStore{
+			FindFunc: func(context.Context, string) (Session, error) {
+				return Session{Data: SessionData{Passport: Passport{User: User{DiscordID: &expectedDiscordID}}}}, nil
+			},
+			UserFromDiscordIDFunc: func(context.Context, string) (int32, error) {
+				return 0, errors.New(SESSION_UNAUTHORIZED)
+			},
+		}
+		sm := NewSessionMiddleware(mockStore)
+		req := httptest.NewRequest("GET", "/", nil)
+		req.AddCookie(&http.Cookie{Name: "connect.sid", Value: cookie})
+		rr := httptest.NewRecorder()
+
+		sm.ValidateCookie(func(http.ResponseWriter, *http.Request) {
+			t.Error("Next handler should not have been called")
+		}).ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("Expected status Unauthorized, got %v", rr.Code)
+		}
+	})
+
 	t.Run("Unable to extract session id", func(t *testing.T) {
 		mockStore := &MockSessionStore{
 			FindFunc: func(ctx context.Context, sid string) (Session, error) {
