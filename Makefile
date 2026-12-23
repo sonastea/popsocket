@@ -1,7 +1,7 @@
 # Change variables as necessary.
 BINARY_NAME :=  popsocket
 PACKAGE_PATH := ./cmd/popsocket/main.go
-GOLANGCI_LINT_VERSION := v2.13.2
+GOLANGCI_LINT_VERSION := v2.16.0
 
 #=============#
 # DEVELOPMENT #
