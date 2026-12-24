@@ -13,6 +13,8 @@ services:
       - "8081"
     environment:
       - POPSOCKET_ADDR=:8081
+      # Sites that can open a connection. Without this, it's only localhost:3000.
+      - ALLOWED_ORIGINS=${ALLOWED_ORIGINS:-kpoppop.com,www.kpoppop.com}
       - REDIS_URL=kpoppop_valkey:6379
       - DATABASE_URL=${DATABASE_URL}
       - SESSION_SECRET_KEY=${SESSION_SECRET_KEY}
