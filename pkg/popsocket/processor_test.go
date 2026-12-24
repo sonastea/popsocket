@@ -8,8 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	mock_client "github.com/sonastea/popsocket/internal/mock/client"
+	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -109,10 +111,21 @@ func (m *mockMessageStore) Save(_ context.Context, msg *ipc.Message) (*ipc.Messa
 	return msg, nil
 }
 
-func TestHandleMessagesIgnoresClaimedSender(t *testing.T) {
+func TestHandleMessagesSavesFromConnectedUserAndClearsCache(t *testing.T) {
 	logger, _ := newTestLogger()
 	store := &mockMessageStore{}
-	p := &PopSocket{logger: logger, MessageService: NewMessageService(store)}
+	cache := miniredis.RunT(t)
+	client, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{cache.Addr()}, DisableCache: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	for _, id := range []int32{1, 2, 3} {
+		if err := cache.Set(convosKey(id), "cached"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &PopSocket{logger: logger, Valkey: client, MessageService: NewMessageService(store)}
 
 	content := "hi"
 	send, _ := proto.Marshal(&ipc.Message{
@@ -122,6 +135,13 @@ func TestHandleMessagesIgnoresClaimedSender(t *testing.T) {
 
 	if store.saved.GetFrom() != 3 {
 		t.Fatalf("Expected message from the connected user 3, got %d", store.saved.GetFrom())
+	}
+
+	// Also in an existing conversation, or the recipient won't see it when they connect later
+	for id, want := range map[int32]bool{1: true, 2: false, 3: false} {
+		if got := cache.Exists(convosKey(id)); got != want {
+			t.Errorf("Cached convos of user %d: got %t, want %t", id, got, want)
+		}
 	}
 }
 

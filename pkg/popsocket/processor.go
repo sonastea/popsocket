@@ -57,16 +57,16 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	// Never trust the sender in the message, it could be anyone.
 	parsed.Message.From = client.ID()
 	sanitizeCreatedAt(parsed.Message)
-	staleConvo := sanitizeConvid(parsed.Message)
-	if staleConvo {
-		p.delConvosCache(ctx, parsed.Message.To, parsed.Message.From)
-	}
+	sanitizeConvid(parsed.Message)
 
 	m, err := p.messageStore.Save(ctx, parsed.Message)
 	if err != nil {
 		p.LogError("Problem saving message: " + err.Error())
 		return
 	}
+	// Every message makes the cached convos of both users stale, not only the
+	// first one. After saving, so that they can't be cached again without it.
+	p.delConvosCache(ctx, m.To, m.From)
 
 	cleanRecv := toWireFormat(m)
 	go p.processRegularMessage(cleanRecv, m)
@@ -137,16 +137,12 @@ func sanitizeCreatedAt(message *ipc.Message) {
 }
 
 // sanitizeConvid ensures regular messages contain a convid to properly process them.
-// returns true if convid is missing and we should invalidate the convos:#
-// in cache assuming a new coversation will be created
-func sanitizeConvid(message *ipc.Message) bool {
+// A missing one means that a new conversation will be created.
+func sanitizeConvid(message *ipc.Message) {
 	if message.Convid == "" {
 		convid := uuid.New()
 		message.Convid = convid.String()
-		return true
 	}
-
-	return false
 }
 
 func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *ipc.EventMessage) {
