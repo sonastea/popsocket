@@ -142,7 +142,7 @@ func TestConvosPostgres(t *testing.T) {
 	assertConvos(t, convos)
 
 	// So is a cache that doesn't work, rather than an empty inbox.
-	cache.Close()
+	server.SetError("ERR unavailable")
 	if convos, err = store.Convos(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}

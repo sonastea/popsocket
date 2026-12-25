@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -183,4 +184,22 @@ func TestLargeInboxHasTimeOnSlowConnection(t *testing.T) {
 	if !c.isActive() {
 		t.Error("not active while something is being sent")
 	}
+}
+
+func TestSlowDownloadIsOnlyCutOffAfterItsTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, c, _ := startHeartbeat(t, validSession(true))
+		inbox := make([]byte, 12<<20) // Doesn't fit in the buffer of the peer, which doesn't read
+		c.send <- inbox
+		time.Sleep(sendTimeout(len(inbox)) - time.Second)
+		synctest.Wait()
+		if ctx.Err() != nil || !c.writing.Load() {
+			t.Fatalf("cut off before the timeout: %v", context.Cause(ctx))
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if ctx.Err() == nil || c.writing.Load() {
+			t.Error("still connected after the timeout")
+		}
+	})
 }

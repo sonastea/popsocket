@@ -122,8 +122,9 @@ func TestEveryFrameIsLimited(t *testing.T) {
 			limiter := tt.limiter(p.limits)
 			for limiter.allow(1, time.Now()) {
 			}
+			before := limiter.used[1]
 			p.handleMessages(ctx, &Client{UserID: 1}, tt.frame)
-			if limiter.allow(1, time.Now()) {
+			if !limiter.used[1].After(before) {
 				t.Error("it isn't counted")
 			}
 		})

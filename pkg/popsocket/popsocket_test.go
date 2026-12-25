@@ -162,6 +162,10 @@ func TestNew(t *testing.T) {
 	if ps.logger == nil {
 		t.Error("logger not initialized")
 	}
+
+	if ps.limits == nil {
+		t.Error("limits not initialized")
+	}
 }
 
 // TestNew_Options ensures New() can handle passed options
