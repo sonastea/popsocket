@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	"github.com/sonastea/popsocket/pkg/config"
 	"github.com/valkey-io/valkey-go"
 )
@@ -231,7 +232,7 @@ func (p *PopSocket) LogWarn(msg string, args ...any) {
 	p.logger.Warn(msg, args...)
 }
 
-// totalClients returns the total number of connected clients including own multiple web connections.
+// totalClients returns the number of connected users, however many connections each has.
 // It reads an atomic counter maintained on register/unregister so the hot
 // connection paths don't contend on mu just to log a count.
 func (p *PopSocket) totalClients() int {
@@ -289,7 +290,8 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := newClient(r.Context(), r.Header.Get("Sec-Websocket-Key"), conn)
+	// Not the Sec-WebSocket-Key, clients can use the same one more than once.
+	client := newClient(r.Context(), uuid.NewString(), conn)
 	client.Conn().SetReadLimit(MaxMessageSize)
 
 	ctx, cancel := context.WithCancelCause(context.Background())

@@ -1,6 +1,7 @@
 package popsocket
 
 import (
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -154,7 +155,9 @@ func BenchmarkMessageDeliveryPostgres(b *testing.B) {
 			name, capacity = "saturated", 1
 		}
 		b.Run(name, func(b *testing.B) {
-			p := &PopSocket{clients: make(map[int32]map[string]client)}
+			logger := slog.New(slog.DiscardHandler)
+			// Clients that can't keep up miss messages, instead of delaying them.
+			p := &PopSocket{logger: logger, clients: make(map[int32]map[string]client)}
 			var readers sync.WaitGroup
 			for _, id := range []int32{1, 2} {
 				c := &Client{UserID: id, send: make(chan []byte, capacity)}

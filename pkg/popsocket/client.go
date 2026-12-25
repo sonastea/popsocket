@@ -3,9 +3,18 @@ package popsocket
 import (
 	"context"
 	"fmt"
+	"sync/atomic"
 
 	"github.com/coder/websocket"
 )
+
+// sendQueueSize is how many messages can wait for a client. One that is further
+// behind is disconnected, and gets everything it missed when it reconnects.
+const sendQueueSize = 128
+
+// maxQueuedBytes is how much can wait for a client, for the same reason. A single
+// message can be larger, inboxes don't have a limit.
+const maxQueuedBytes = 16 << 20
 
 type client interface {
 	Conn() *websocket.Conn
@@ -20,7 +29,19 @@ type Client struct {
 	DiscordID *string `json:"discordId,omitempty"`
 	connID    string
 	SID       string `json:"sid"`
-	UserID    int32  `json:"userId,omitempty"`
+	// queued is the number of bytes waiting to be sent.
+	queued atomic.Int64
+	UserID int32 `json:"userId,omitempty"`
+}
+
+// reserve reports whether a message fits in the queue, and counts it if so.
+func (c *Client) reserve(size int) bool {
+	queued := c.queued.Add(int64(size))
+	if queued > int64(size) && queued > maxQueuedBytes {
+		c.queued.Add(-int64(size))
+		return false
+	}
+	return true
 }
 
 func (c *Client) Conn() *websocket.Conn {
@@ -42,7 +63,7 @@ func (c *Client) Send() chan []byte {
 // newClient returns an instance of Client with the corresponding user metadata.
 func newClient(ctx context.Context, connKey string, conn *websocket.Conn) *Client {
 	client := &Client{
-		send:   make(chan []byte, MaxMessageSize),
+		send:   make(chan []byte, sendQueueSize),
 		conn:   conn,
 		connID: connKey,
 	}
@@ -60,6 +81,28 @@ func newClient(ctx context.Context, connKey string, conn *websocket.Conn) *Clien
 	}
 
 	return client
+}
+
+// enqueue sends a message without waiting for the client. Waiting would hold up
+// the messages of everyone else, so one that can't keep up is disconnected.
+func (p *PopSocket) enqueue(client client, message []byte) {
+	c, _ := client.(*Client)
+	if c == nil || c.reserve(len(message)) {
+		select {
+		case client.Send() <- message:
+			return
+		default:
+			if c != nil {
+				c.queued.Add(-int64(len(message)))
+			}
+		}
+	}
+
+	p.LogWarn("Disconnecting client that can't keep up", "clientID", client.ID(), "connID", client.ConnID())
+	if conn := client.Conn(); conn != nil {
+		// In the background, because closing can take a while.
+		go func() { _ = conn.CloseNow() }()
+	}
 }
 
 // messageReceiver listens for incoming messages from the client
@@ -111,14 +154,17 @@ func (p *PopSocket) messageSender(ctx context.Context, client *Client) {
 			if !ok {
 				return
 			}
-			writeCtx, cancel := context.WithTimeout(ctx, writeTimeout-10)
+			writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := client.Conn().Write(writeCtx, websocket.MessageBinary, message)
 			// Cancel immediately instead of deferring: a defer inside this
 			// loop would pile up one live timer per sent message until the
 			// sender exits.
 			cancel()
+			client.queued.Add(-int64(len(message)))
 			if err != nil {
 				p.LogError("messageSender write error", "error", err.Error())
+				// Ends messageReceiver too, nothing can be sent to it anymore.
+				_ = client.Conn().CloseNow()
 				return
 			}
 		}

@@ -96,6 +96,10 @@ func readFrame(t *testing.T, conn *websocket.Conn) []byte {
 	return data
 }
 
+func textMessage(to int32, content string) *ipc.Message {
+	return &ipc.Message{Convid: "conversation", To: to, Content: &content, CreatedAt: time.Now().Format(time.RFC3339)}
+}
+
 // These used to panic outside of a request, which stops the server for everyone.
 func TestMalformedReadDoesNotStopServer(t *testing.T) {
 	_, dial := startSocketServer(t, &stubMessageStore{})
@@ -118,5 +122,91 @@ func TestConvosErrorMakesClientReconnect(t *testing.T) {
 	// kpoppop doesn't connect again after a normal closure.
 	if got := websocket.CloseStatus(err); got != websocket.StatusTryAgainLater {
 		t.Fatalf("close status = %v (%v), want %v", got, err, websocket.StatusTryAgainLater)
+	}
+}
+
+// A client that doesn't read anything can't hold up the messages of others.
+func TestStuckClientDoesNotBlockOthers(t *testing.T) {
+	content := string(make([]byte, 256<<10))
+	p, dial := startSocketServer(t, &stubMessageStore{convos: &ipc.ContentConversationsResponse{
+		Conversations: []*ipc.Conversation{{Convid: "large", Messages: []*ipc.Message{{Content: &content}}}},
+	}})
+	stuck, sender, recipient := dial(1), dial(2), dial(3)
+	request := toWireFormat(&ipc.EventMessage{Event: ipc.EventType_CONVERSATIONS})
+	for range 2000 {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		err := stuck.Write(ctx, websocket.MessageBinary, request)
+		cancel()
+		if err != nil {
+			break // Disconnected, as it should be
+		}
+	}
+	writeProto(t, sender, textMessage(1, "to the stuck client"))
+	writeProto(t, sender, textMessage(3, "to somebody else"))
+	var got ipc.Message
+	if err := proto.Unmarshal(readFrame(t, recipient), &got); err != nil || got.GetContent() != "to somebody else" {
+		t.Fatalf("got %v, %v", &got, err)
+	}
+	// New connections still work, and the stuck one is gone.
+	dial(4)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		p.mu.RLock()
+		_, connected := p.clients[1]
+		p.mu.RUnlock()
+		if !connected {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stuck client is still registered")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestMessagesArriveInOrderOncePerTab(t *testing.T) {
+	p, dial := startSocketServer(t, &stubMessageStore{})
+	sender := dial(1)
+	tabs := []*websocket.Conn{sender, dial(1), dial(2), dial(2)}
+	// Registering happens right after the handshake.
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		p.mu.RLock()
+		connected := len(p.clients[1]) + len(p.clients[2])
+		p.mu.RUnlock()
+		if connected == len(tabs) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d of %d tabs connected", connected, len(tabs))
+		}
+	}
+	const messages = 100
+	for i := range messages {
+		writeProto(t, sender, textMessage(2, strconv.Itoa(i)))
+	}
+	for i, tab := range tabs {
+		for want := range messages {
+			var got ipc.Message
+			if err := proto.Unmarshal(readFrame(t, tab), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.GetContent() != strconv.Itoa(want) {
+				t.Fatalf("tab %d got %q, want %d", i, got.GetContent(), want)
+			}
+		}
+	}
+}
+
+func TestQueueLimitsBytes(t *testing.T) {
+	logger, _ := newTestLogger()
+	p := &PopSocket{logger: logger}
+	c := newClient(t.Context(), "conn", nil)
+	p.enqueue(c, make([]byte, maxQueuedBytes+1)) // An inbox can be larger, when nothing else waits
+	p.enqueue(c, make([]byte, 1))
+	if got := len(c.send); got != 1 {
+		t.Errorf("%d messages in the queue, want 1", got)
+	}
+	if got := c.queued.Load(); got != maxQueuedBytes+1 {
+		t.Errorf("%d bytes in the queue, want %d", got, maxQueuedBytes+1)
 	}
 }

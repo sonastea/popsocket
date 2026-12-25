@@ -76,8 +76,8 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 		return
 	}
 
-	cleanRecv := toWireFormat(m)
-	go p.processRegularMessage(cleanRecv, m)
+	// Not in the background, or messages could arrive in another order.
+	p.processRegularMessage(toWireFormat(m), m)
 }
 
 func parseMessage(recv []byte) (*ParsedMessage, error) {
@@ -176,14 +176,14 @@ func (p *PopSocket) processRegularMessage(send []byte, m *ipc.Message) {
 
 	if recipients, ok := p.clients[m.To]; ok {
 		for _, client := range recipients {
-			client.Send() <- send
+			p.enqueue(client, send)
 		}
 	}
 
 	if !m.FromSelf {
 		if sender, ok := p.clients[m.From]; ok {
 			for _, client := range sender {
-				client.Send() <- send
+				p.enqueue(client, send)
 			}
 		}
 	}
@@ -196,7 +196,7 @@ func (p *PopSocket) writeEventMessage(client client, msg *ipc.EventMessage) erro
 	}
 
 	encoded, _ := proto.Marshal(msg)
-	client.Send() <- encoded
+	p.enqueue(client, encoded)
 
 	return nil
 }
