@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -18,6 +19,7 @@ type DB interface {
 	Exec(ctx context.Context, query string, args ...interface{}) (pgconn.CommandTag, error)
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, query string, args ...interface{}) pgx.Row
+	SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults
 	Ping(ctx context.Context) error
 	Close()
 }
@@ -35,9 +37,17 @@ func IsForeignKeyViolation(err error) bool {
 
 // NewPostgres creates a DB backed by a pgx connection pool.
 func NewPostgres(ctx context.Context, connString string) (DB, error) {
-	pool, err := pgxpool.New(ctx, connString)
+	config, err := pgxpool.ParseConfig(connString)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create connection pool: %s", err)
+		return nil, fmt.Errorf("unable to parse connection string: %w", err)
+	}
+	// Idle connections are pinged before they're used. Without a timeout, one
+	// that silently broke holds up the request.
+	config.PingTimeout = 2 * time.Second
+
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		return nil, fmt.Errorf("unable to create connection pool: %w", err)
 	}
 
 	return &postgres{pool: pool}, nil

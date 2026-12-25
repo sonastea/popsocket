@@ -15,13 +15,14 @@ var _ db.DB = (*mockDB)(nil)
 type mockDB struct {
 	t testing.TB
 
-	BeginFunc    func(ctx context.Context) (pgx.Tx, error)
-	BeginTxFunc  func(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
-	ExecFunc     func(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error)
-	QueryFunc    func(ctx context.Context, query string, args ...any) (pgx.Rows, error)
-	QueryRowFunc func(ctx context.Context, query string, args ...any) pgx.Row
-	PingFunc     func(ctx context.Context) error
-	CloseFunc    func()
+	BeginFunc     func(ctx context.Context) (pgx.Tx, error)
+	BeginTxFunc   func(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
+	ExecFunc      func(ctx context.Context, query string, args ...any) (pgconn.CommandTag, error)
+	QueryFunc     func(ctx context.Context, query string, args ...any) (pgx.Rows, error)
+	QueryRowFunc  func(ctx context.Context, query string, args ...any) pgx.Row
+	SendBatchFunc func(ctx context.Context, batch *pgx.Batch) pgx.BatchResults
+	PingFunc      func(ctx context.Context) error
+	CloseFunc     func()
 }
 
 // New creates a mock whose behavior is configured by the test through function fields.
@@ -78,6 +79,14 @@ func (md *mockDB) QueryRow(ctx context.Context, query string, args ...any) pgx.R
 	return md.QueryRowFunc(ctx, query, args...)
 }
 
+func (md *mockDB) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
+	md.t.Helper()
+	if md.SendBatchFunc == nil {
+		return failedBatch{err: md.unexpectedCall("SendBatch")}
+	}
+	return md.SendBatchFunc(ctx, batch)
+}
+
 func (md *mockDB) Ping(ctx context.Context) error {
 	md.t.Helper()
 	if md.PingFunc == nil {
@@ -94,6 +103,16 @@ func (md *mockDB) Close() {
 	}
 	md.CloseFunc()
 }
+
+// failedBatch is what an unexpected SendBatch returns.
+type failedBatch struct {
+	pgx.BatchResults
+	err error
+}
+
+func (b failedBatch) Close() error { return b.err }
+
+func (b failedBatch) Query() (pgx.Rows, error) { return nil, b.err }
 
 // RowFunc lets a test provide the Scan behavior of a pgx.Row.
 type RowFunc func(dest ...any) error

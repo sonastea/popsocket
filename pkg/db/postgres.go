@@ -37,6 +37,12 @@ func (pg *postgres) QueryRow(ctx context.Context, query string, args ...interfac
 	return pg.pool.QueryRow(ctx, query, args...)
 }
 
+// SendBatch wraps the pgxpool.Pool's SendBatch method. Without an explicit
+// transaction, the statements of a batch succeed or fail together.
+func (pg *postgres) SendBatch(ctx context.Context, batch *pgx.Batch) pgx.BatchResults {
+	return pg.pool.SendBatch(ctx, batch)
+}
+
 // Ping wraps the pgxpool.Pool's Ping method.
 func (pg *postgres) Ping(ctx context.Context) error {
 	return pg.pool.Ping(ctx)

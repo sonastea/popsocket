@@ -63,16 +63,15 @@ func (c *saveQueryCounts) reset() {
 	c.rollbacks.Store(0)
 }
 
-func (c *saveQueryCounts) assertTransactions(t *testing.T, begins, commits, rollbacks int64) {
+// assertRoundTrips checks that saves are a single batch each, without a
+// transaction of their own.
+func (c *saveQueryCounts) assertRoundTrips(t *testing.T, saves int64) {
 	t.Helper()
-	if got := c.begins.Load(); got != begins {
-		t.Errorf("BEGIN count = %d, want %d", got, begins)
+	if got := c.calls.Load(); got != saves {
+		t.Errorf("database calls = %d, want %d", got, saves)
 	}
-	if got := c.commits.Load(); got != commits {
-		t.Errorf("COMMIT count = %d, want %d", got, commits)
-	}
-	if got := c.rollbacks.Load(); got != rollbacks {
-		t.Errorf("ROLLBACK count = %d, want %d", got, rollbacks)
+	if got := c.begins.Load(); got != 0 {
+		t.Errorf("BEGIN count = %d, want 0", got)
 	}
 }
 
@@ -200,7 +199,7 @@ func TestMessageStoreSavePostgres(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					counts.assertTransactions(t, 1, 1, 0)
+					counts.assertRoundTrips(t, 1)
 					if saved != msg {
 						t.Fatal("Save did not return the saved message")
 					}
@@ -246,7 +245,7 @@ func TestMessageStoreSavePostgresConcurrent(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	counts.assertTransactions(t, writers, writers, 0)
+	counts.assertRoundTrips(t, writers)
 	assertSaveRows(t, pool, 1, 2, writers)
 }
 
@@ -317,7 +316,6 @@ func testSaveUncommittedConflict(t *testing.T, creatorCommits bool) {
 	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
-	counts.assertTransactions(t, 1, 1, 0)
 	assertSaveRows(t, pool, 1, 2, 1)
 }
 
@@ -327,7 +325,6 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 		setup    string
 		code     string
 		existing bool
-		commit   bool
 	}{
 		{
 			name:  "conversation",
@@ -362,7 +359,7 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 			setup: `CREATE TABLE allowed_content (content text PRIMARY KEY);
 				ALTER TABLE "Message" ADD FOREIGN KEY (content) REFERENCES allowed_content(content)
 				DEFERRABLE INITIALLY DEFERRED`,
-			code: "23503", commit: true,
+			code: "23503",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -388,11 +385,9 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 			if saved != nil || !errors.As(err, &pgErr) || pgErr.Code != tc.code {
 				t.Fatalf("Save = %v, %v; want PostgreSQL error %s", saved, err, tc.code)
 			}
-			if tc.commit {
-				// PostgreSQL itself rolls back a failed deferred constraint at COMMIT.
-				counts.assertTransactions(t, 1, 1, 0)
-			} else {
-				counts.assertTransactions(t, 1, 0, 1)
+			// PostgreSQL rolls back by itself, also for a deferred constraint.
+			if got := counts.begins.Load() + counts.rollbacks.Load(); got != 0 {
+				t.Errorf("BEGIN and ROLLBACK count = %d, want 0", got)
 			}
 			assertSaveRows(t, pool, conversations, 0, 0)
 		})
@@ -411,35 +406,23 @@ func TestMessageStoreSavePostgresSenderFallback(t *testing.T) {
 	if saved.GetFromUser() != "recipient" || saved.FromPhoto != nil {
 		t.Fatalf("sender metadata = %q, %v", saved.GetFromUser(), saved.FromPhoto)
 	}
-	counts.assertTransactions(t, 1, 1, 0)
+	counts.assertRoundTrips(t, 1)
 }
 
 func TestMessageStoreSavePostgresMissingSender(t *testing.T) {
 	pool, counts := newSavePostgres(t)
-	// Preserve valid FK targets but make the batch's sender Scan return no rows
-	// after the inserts succeed. A callback error must still roll everything back.
+	// Foreign keys make this impossible, but it's saved by the time it's known.
 	if _, err := pool.Exec(t.Context(), `
 		ALTER TABLE "User" RENAME TO user_data;
 		CREATE VIEW "User" AS SELECT * FROM user_data WHERE false
 	`); err != nil {
 		t.Fatal(err)
 	}
-	store := NewMessageStore(nil, pool)
 	counts.reset()
-	saved, err := store.Save(t.Context(), saveTestMessage("conversation"))
-	if saved != nil || !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("Save = %v, %v; want nil, ErrNoRows", saved, err)
+	saved, err := NewMessageStore(nil, pool).Save(t.Context(), saveTestMessage("conversation"))
+	if err != nil || saved.FromUser != nil || saved.FromPhoto != nil {
+		t.Fatalf("Save = %v, %v; want it without a name", saved, err)
 	}
-	counts.assertTransactions(t, 1, 0, 1)
-	assertSaveRows(t, pool, 0, 0, 0)
-
-	if _, err := pool.Exec(t.Context(), `CREATE OR REPLACE VIEW "User" AS SELECT * FROM user_data`); err != nil {
-		t.Fatal(err)
-	}
-	counts.reset()
-	if _, err := store.Save(t.Context(), saveTestMessage("conversation")); err != nil {
-		t.Fatal(err)
-	}
-	counts.assertTransactions(t, 1, 1, 0)
+	counts.assertRoundTrips(t, 1)
 	assertSaveRows(t, pool, 1, 2, 1)
 }

@@ -213,33 +213,18 @@ func (ms *messageStore) Convos(ctx context.Context, user_id int32) (*ipc.Content
 
 // Save upserts a Conversations between users and adds or updates connected messages to the db.
 func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error) {
-	var convid int
+	// Everything is in one batch, for a single round trip. It isn't in an explicit
+	// transaction, but PostgreSQL still rolls back all of it when a statement fails.
+	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, 4)}
+	// Waits for anyone else creating it. Statements after this one see theirs.
+	batch.Queue(`INSERT INTO "Conversation" (convid) VALUES ($1)
+		ON CONFLICT (convid) DO NOTHING`, msg.Convid)
 
-	tx, err := ms.db.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-
-	err = tx.QueryRow(ctx, `INSERT INTO "Conversation" (convid) VALUES ($1)
-		ON CONFLICT (convid) DO NOTHING
-		RETURNING id
-		`, msg.Convid).Scan(&convid)
-	if db.IsNoRows(err) {
-		// A conflicting INSERT returns no row. Resolve the ID in a separate
-		// statement so READ COMMITTED also sees a concurrent creator's commit.
-		err = tx.QueryRow(ctx, `SELECT id FROM "Conversation" WHERE convid = $1`, msg.Convid).Scan(&convid)
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	// Once the conversation ID is resolved, batch the remaining ordered statements
-	// to avoid separate round trips. Close checks every result before COMMIT.
-	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, 3)}
-	batch.Queue(`INSERT INTO "_ConversationToUser" ("A", "B") VALUES ($1, $2), ($1, $3)
-		ON CONFLICT DO NOTHING
-		`, convid, msg.From, msg.To)
+	batch.Queue(`INSERT INTO "_ConversationToUser" ("A", "B")
+		SELECT c.id, member.id
+		FROM "Conversation" c CROSS JOIN (VALUES ($2::int), ($3::int)) AS member(id)
+		WHERE c.convid = $1
+		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
 
 	batch.Queue(`
 		INSERT INTO "Message" ("convId", "recipientId","userId", content, "createdAt", "fromSelf", read)
@@ -251,11 +236,15 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 		batch.Queue(`
 			SELECT displayname, photo, username
 			FROM "User" WHERE id = $1`, msg.From).QueryRow(func(row pgx.Row) error {
-			return row.Scan(&displayName, &photo, &username)
+			// The message is saved, even without a name.
+			if err := row.Scan(&displayName, &photo, &username); !db.IsNoRows(err) {
+				return err
+			}
+			return nil
 		})
 	}
 
-	if err := tx.SendBatch(ctx, batch).Close(); err != nil {
+	if err := ms.db.SendBatch(ctx, batch).Close(); err != nil {
 		return nil, err
 	}
 
@@ -265,11 +254,6 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 		if msg.FromUser == nil {
 			msg.FromUser = username
 		}
-	}
-
-	err = tx.Commit(ctx)
-	if err != nil {
-		return nil, err
 	}
 
 	return msg, nil
