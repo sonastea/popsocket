@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
+	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -174,6 +176,11 @@ func (p *PopSocket) processRegularMessage(send []byte, m *ipc.Message) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
+	p.delivered(m.To).Add(1)
+	if m.From != m.To {
+		p.delivered(m.From).Add(1)
+	}
+
 	if recipients, ok := p.clients[m.To]; ok {
 		for _, client := range recipients {
 			p.enqueue(client, send)
@@ -220,7 +227,29 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	result, err := p.messageStore.Convos(ctx, client.ID())
+	const attempts = 3
+	var err error
+	for attempt := 1; attempt <= attempts; attempt++ {
+		delivered := p.delivered(client.ID()).Load()
+		var encoded []byte
+		if encoded, err = p.encodedConvos(ctx, client.ID()); err != nil {
+			break
+		}
+
+		// These replace what the client has, including a message that arrived since
+		// they were read. Get them again if there is one. Nothing is delivered
+		// while holding the lock.
+		p.mu.Lock()
+		current := attempt == attempts || p.delivered(client.ID()).Load() == delivered
+		if current {
+			p.enqueue(client, encoded)
+		}
+		p.mu.Unlock()
+		if current {
+			return
+		}
+	}
+
 	if err != nil {
 		p.LogError("Error getting client's conversations", "clientID", client.ID(), "error", err)
 		// Without a response the client would keep waiting, it asks again when
@@ -228,17 +257,54 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 		if conn := client.Conn(); conn != nil {
 			go func() { _ = conn.Close(websocket.StatusTryAgainLater, "Unable to get conversations.") }()
 		}
-		return
+	}
+}
+
+// delivered counts messages that were delivered to the user. Some users share a
+// counter, which only means that convos are read again when they didn't have to.
+func (p *PopSocket) delivered(userID int32) *atomic.Uint64 {
+	return &p.deliveries[uint32(userID)%uint32(len(p.deliveries))]
+}
+
+// convosEncoder is a MessageStore that has convos in wire-format, which don't
+// have to be decoded just to encode them again.
+type convosEncoder interface {
+	encodedConvos(ctx context.Context, userID int32) ([]byte, error)
+}
+
+// encodedConvos returns the EventMessage with the user's convos in wire-format.
+func (p *PopSocket) encodedConvos(ctx context.Context, userID int32) ([]byte, error) {
+	if store, ok := p.messageStore.(convosEncoder); ok {
+		convos, err := store.encodedConvos(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		return wrapConvos(convos), nil
 	}
 
-	message := &ipc.EventMessage{
+	convos, err := p.messageStore.Convos(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	return proto.Marshal(&ipc.EventMessage{
 		Event:   ipc.EventType_CONVERSATIONS,
-		Content: &ipc.EventMessage_RespConvos{RespConvos: result},
-	}
+		Content: &ipc.EventMessage_RespConvos{RespConvos: convos},
+	})
+}
 
-	if err := p.writeEventMessage(client, message); err != nil {
-		p.LogError("conversations", "WriteError", err.Error())
-	}
+// Field numbers of EventMessage.
+const (
+	eventField      protowire.Number = 1
+	respConvosField protowire.Number = 3
+)
+
+// wrapConvos puts an encoded ContentConversationsResponse in an EventMessage.
+func wrapConvos(convos []byte) []byte {
+	b := make([]byte, 0, len(convos)+16)
+	b = protowire.AppendTag(b, eventField, protowire.VarintType)
+	b = protowire.AppendVarint(b, uint64(ipc.EventType_CONVERSATIONS))
+	b = protowire.AppendTag(b, respConvosField, protowire.BytesType)
+	return protowire.AppendBytes(b, convos)
 }
 
 // convosKey builds the cache key for a user's convos payload
@@ -247,14 +313,29 @@ func convosKey(userID int32) string {
 	return "convos:" + strconv.FormatInt(int64(userID), 10)
 }
 
+// convosLeaseKey builds the key of the lease that is needed to cache the convos
+// of a user. The braces keep both keys together in a cluster.
+func convosLeaseKey(userID int32) string {
+	return "lease:{" + convosKey(userID) + "}"
+}
+
 // delConvosCache is a helper function that removes the convo:key between two
-// users to avoid retrieving stale convos when processing regular messages.
+// users to avoid retrieving stale convos when processing regular messages. Also
+// removes the leases, for convos that are being read from before the change.
 func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int32) {
-	p.Valkey.DoMulti(
-		ctx,
-		p.Valkey.B().Del().Key(convosKey(to_id)).Build(),
-		p.Valkey.B().Del().Key(convosKey(from_id)).Build(),
-	)
+	// The change is there, even when the client that made it isn't anymore.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheTimeout)
+	defer cancel()
+	cmds := make([]valkey.Completed, 0, 2)
+	cmds = append(cmds, p.Valkey.B().Del().Key(convosKey(to_id), convosLeaseKey(to_id)).Build().ToRetryable())
+	if from_id != to_id {
+		cmds = append(cmds, p.Valkey.B().Del().Key(convosKey(from_id), convosLeaseKey(from_id)).Build().ToRetryable())
+	}
+	for _, result := range p.Valkey.DoMulti(ctx, cmds...) {
+		if err := result.Error(); err != nil {
+			p.LogError("Error clearing cached convos", "error", err)
+		}
+	}
 }
 
 // read handles the logic of marking a message as read by calling to

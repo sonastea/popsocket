@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
 	"github.com/valkey-io/valkey-go"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -30,10 +33,29 @@ type messageStore struct {
 	db    db.DB
 }
 
-const CONVERSATION_TTL = 604800 // 7 days in seconds
+const (
+	// convosTTL limits how long a changed name or photo isn't there yet, kpoppop
+	// doesn't clear the cache for those.
+	convosTTL = 15 * time.Minute
+
+	// convosLeaseTTL has to be longer than it takes to query convos.
+	convosLeaseTTL = 30 * time.Second
+
+	// cacheTimeout is how long to wait for the cache, everything works without it.
+	cacheTimeout = 500 * time.Millisecond
+)
 
 // ErrNotInConversation is returned when either user isn't in the conversation.
 var ErrNotInConversation = errors.New("sender or recipient isn't in the conversation")
+
+// cacheConvosScript caches convos, unless something changed since they were
+// queried. That removes the lease, see delConvosCache.
+var cacheConvosScript = valkey.NewLuaScript(`
+	if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
+	redis.call('DEL', KEYS[2])
+	redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+	return 1
+`)
 
 // NewMessageService creates a new instance of MessageService.
 func NewMessageService(store MessageStore) MessageService {
@@ -52,167 +74,114 @@ func NewMessageStore(cache valkey.Client, db db.DB) *messageStore {
 
 // Convos retrieves user's conversations and messages in the cache or the database on a cache miss.
 func (ms *messageStore) Convos(ctx context.Context, user_id int32) (*ipc.ContentConversationsResponse, error) {
-	result, _ := ms.convosInCache(ctx, user_id)
-	if result != nil {
-		return result, nil
+	encoded, err := ms.encodedConvos(ctx, user_id)
+	if err != nil {
+		return nil, err
+	}
+	result := &ipc.ContentConversationsResponse{}
+	if err := proto.Unmarshal(encoded, result); err != nil {
+		return nil, fmt.Errorf("decoding conversations: %w", err)
+	}
+	return result, nil
+}
+
+// encodedConvos is Convos in wire-format, which is also what is in the cache.
+func (ms *messageStore) encodedConvos(ctx context.Context, userID int32) ([]byte, error) {
+	cached, lease := ms.convosInCache(ctx, userID)
+	if cached != nil {
+		return cached, nil
 	}
 
-	query := `
-        WITH user_conversations AS (
-          SELECT DISTINCT c.id, c.convid
-          FROM "Conversation" c
-          JOIN "_ConversationToUser" cu ON c.id = cu."A"
-          WHERE cu."B" = $1
-        ),
-        conversation_users AS (
-          SELECT uc.id, uc.convid, u.id as user_id, u.username, u.displayname, u.photo, u.status
-          FROM user_conversations uc
-          JOIN "_ConversationToUser" cu ON uc.id = cu."A"
-          JOIN "User" u ON cu."B" = u.id
-          WHERE u.id != $1
-        ),
-        conversation_messages AS (
-          SELECT c.id, c.convid, m.*
-          FROM user_conversations c
-          LEFT JOIN "Message" m ON c.convid = m."convId"
-        )
-        SELECT
-          cu.user_id as id, cu.convid, cu.username, cu.displayname, cu.photo, cu.status,
-          cm."recipientId", cm."userId", cm.content, cm."createdAt", cm."fromSelf", cm.read
-        FROM conversation_users cu
-        LEFT JOIN conversation_messages cm ON cu.convid = cm.convid
-        ORDER BY cu.id, cm."createdAt" asc
-        `
+	convos, err := ms.queryConvos(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := proto.Marshal(convos)
+	if err != nil {
+		return nil, fmt.Errorf("encoding conversations: %w", err)
+	}
 
-	rows, err := ms.db.Query(ctx, query, user_id)
+	if lease != "" {
+		ms.convosToCache(ctx, encoded, userID, lease)
+	}
+	return encoded, nil
+}
+
+// queryConvos retrieves user's conversations and messages in the database.
+func (ms *messageStore) queryConvos(ctx context.Context, userID int32) (*ipc.ContentConversationsResponse, error) {
+	batch := &pgx.Batch{}
+	// The first user of each conversation is who it's with, which is only the
+	// user themselves when nobody else is in it.
+	batch.Queue(`
+		SELECT c.convid, u.id, u.username, u.displayname, u.photo, u.status
+		FROM "_ConversationToUser" me
+		JOIN "Conversation" c ON c.id = me."A"
+		JOIN "_ConversationToUser" other ON other."A" = c.id
+		JOIN "User" u ON u.id = other."B"
+		WHERE me."B" = $1
+		ORDER BY c.id, u.id = $1, u.id`, userID)
+	batch.Queue(`
+		SELECT m."convId", m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf", m.read
+		FROM "_ConversationToUser" me
+		JOIN "Conversation" c ON c.id = me."A"
+		JOIN "Message" m ON m."convId" = c.convid
+		WHERE me."B" = $1
+		ORDER BY m."convId", m."createdAt", m.id`, userID)
+	results := ms.db.SendBatch(ctx, batch)
+	defer func() { _ = results.Close() }()
+
+	rows, err := results.Query()
 	if err != nil {
 		return nil, fmt.Errorf("querying conversations: %w", err)
 	}
-	defer rows.Close()
-
-	conversationsMap := make(map[string]*ipc.Conversation)
-
+	var convos []*ipc.Conversation
+	byConvid := make(map[string]*ipc.Conversation)
 	for rows.Next() {
-		var conv ipc.Conversation
-		var msg ipc.Message
-		var recipientID, fromUserID *int32
-		var createdAt time.Time
-
-		err := rows.Scan(
-			&conv.Id,
-			&conv.Convid,
-			&conv.Username,
-			&conv.Displayname,
-			&conv.Photo,
-			&conv.Status,
-			&recipientID,
-			&fromUserID,
-			&msg.Content,
-			&createdAt,
-			&msg.FromSelf,
-			&msg.Read,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("scanning row: %w", err)
+		conv := &ipc.Conversation{}
+		if err := rows.Scan(&conv.Convid, &conv.Id, &conv.Username, &conv.Displayname, &conv.Photo, &conv.Status); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scanning conversation: %w", err)
 		}
-
-		existingConv, exists := conversationsMap[conv.Convid]
-		if !exists {
-			conv.Messages = make([]*ipc.Message, 0, 8)
-			conv.Unread = 0
-			conversationsMap[conv.Convid] = &conv
-			existingConv = &conv
-		}
-
-		msg.Convid = conv.Convid
-		if recipientID != nil {
-			msg.To = *recipientID
-		}
-		if fromUserID != nil {
-			msg.From = *fromUserID
-		}
-		msg.CreatedAt = createdAt.Format(time.RFC3339)
-		existingConv.Messages = append(existingConv.Messages, &msg)
-		if !msg.Read && !msg.FromSelf && msg.To == user_id {
-			existingConv.Unread++
+		if byConvid[conv.Convid] == nil {
+			byConvid[conv.Convid] = conv
+			convos = append(convos, conv)
 		}
 	}
-
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterating conversation rows: %w", err)
+		return nil, fmt.Errorf("iterating conversations: %w", err)
 	}
 
-	selfQuery := `
-		SELECT
-				u.id, c.convid, u.username, u.displayname, u.photo, u.status,
-				m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf", m.read
-		FROM "Conversation" c
-		JOIN "_ConversationToUser" cu ON c.id = cu."A"
-		JOIN "User" u ON cu."B" = u.id
-		LEFT JOIN "Message" m ON c.convid = m."convId"
-		WHERE cu."B" = $1 AND (m."fromSelf" = true OR m."fromSelf" IS NULL)
-		ORDER BY m."createdAt" asc
-		`
-
-	selfRows, err := ms.db.Query(ctx, selfQuery, user_id)
+	rows, err = results.Query()
 	if err != nil {
-		return nil, fmt.Errorf("querying self conversation: %w", err)
+		return nil, fmt.Errorf("querying messages: %w", err)
 	}
-	defer selfRows.Close()
-
-	for selfRows.Next() {
-		var conv ipc.Conversation
-		var msg ipc.Message
-		var recipientID, fromUserID *int32
+	defer rows.Close()
+	for rows.Next() {
+		msg := &ipc.Message{}
 		var createdAt time.Time
-		err := selfRows.Scan(
-			&conv.Id,
-			&conv.Convid,
-			&conv.Username,
-			&conv.Displayname,
-			&conv.Photo,
-			&conv.Status,
-			&recipientID,
-			&fromUserID,
-			&msg.Content,
-			&createdAt,
-			&msg.FromSelf,
-			&msg.Read,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("scanning self conversation row: %w", err)
+		if err := rows.Scan(&msg.Convid, &msg.To, &msg.From, &msg.Content, &createdAt, &msg.FromSelf, &msg.Read); err != nil {
+			return nil, fmt.Errorf("scanning message: %w", err)
 		}
-
-		existingConv, exists := conversationsMap[conv.Convid]
-		if !exists {
-			conv.Messages = make([]*ipc.Message, 0, 8)
-			conv.Unread = 0
-			conversationsMap[conv.Convid] = &conv
-			existingConv = &conv
+		conv := byConvid[msg.Convid]
+		// A conversation can have been started in between the two queries. In the
+		// one with only the user, messages from others aren't notes to themselves.
+		if conv == nil || conv.Id == userID && !msg.FromSelf {
+			continue
 		}
-
 		msg.Convid = conv.Convid
-		if recipientID != nil {
-			msg.To = *recipientID
-		}
-		if fromUserID != nil {
-			msg.From = *fromUserID
-		}
 		msg.CreatedAt = createdAt.Format(time.RFC3339)
-		existingConv.Messages = append(existingConv.Messages, &msg)
+		conv.Messages = append(conv.Messages, msg)
+		if !msg.Read && !msg.FromSelf && msg.To == userID {
+			conv.Unread++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterating messages: %w", err)
 	}
 
-	result = &ipc.ContentConversationsResponse{
-		Conversations: make([]*ipc.Conversation, 0, len(conversationsMap)),
-	}
-
-	for _, conv := range conversationsMap {
-		result.Conversations = append(result.Conversations, conv)
-	}
-	ms.saveConversationSessions(ctx, conversationsMap)
-	ms.convosToCache(ctx, result, user_id)
-
-	return result, nil
+	// kpoppop sorts by the latest message, so there has to be one.
+	convos = slices.DeleteFunc(convos, func(conv *ipc.Conversation) bool { return len(conv.Messages) == 0 })
+	return &ipc.ContentConversationsResponse{Conversations: convos}, nil
 }
 
 // Save upserts a Conversations between users and adds or updates connected messages to the db.
@@ -304,51 +273,65 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
 	}, nil
 }
 
-// convosInCache retrieves convos in the cache and returns nil on a cache miss.
-func (ms *messageStore) convosInCache(ctx context.Context, user_id int32) (*ipc.ContentConversationsResponse, error) {
-	bd, err := ms.cache.Do(ctx, ms.cache.B().Get().Key(convosKey(user_id)).Build()).AsBytes()
-	if err != nil {
-		if valkey.IsValkeyNil(err) {
-			return nil, nil
-		}
-		Logger().Error(fmt.Sprintf("Error retrieving convos in cache: %v", err))
-	}
+// convosInCache retrieves encoded convos in the cache. On a miss it returns nil
+// and the lease to cache them with, which is empty when the cache isn't available.
+func (ms *messageStore) convosInCache(ctx context.Context, userID int32) (cached []byte, lease string) {
+	ctx, cancel := context.WithTimeout(ctx, cacheTimeout)
+	defer cancel()
 
-	res := &ipc.ContentConversationsResponse{}
-	err = proto.Unmarshal(bd, res)
-	if err != nil {
-		return nil, errors.New("error unmarshalling convos from cache")
-	}
-
-	return res, nil
-}
-
-// saveConversationSessions saves each conversation's user id as a hashed key
-// to the cache, batched into a single DoMulti round trip instead of one
-// command per conversation.
-// This is a leftover implementation from the nestjs implementation.
-func (ms *messageStore) saveConversationSessions(ctx context.Context, conversations map[string]*ipc.Conversation) {
-	if len(conversations) == 0 {
-		return
-	}
-
-	cmds := make([]valkey.Completed, 0, len(conversations))
-	for _, conv := range conversations {
-		cmds = append(cmds, ms.cache.B().Hset().
-			Key("convosession:"+strconv.FormatInt(int64(conv.Id), 10)).
-			FieldValue().FieldValue("id", strconv.FormatInt(int64(conv.Id), 10)).
-			Build())
-	}
-	ms.cache.DoMulti(ctx, cmds...)
-}
-
-// convosToCache saves the response from `Convos` to the cache for faster retrieval.
-func (ms *messageStore) convosToCache(ctx context.Context, convosResp *ipc.ContentConversationsResponse, user_id int32) {
-	bd, _ := proto.Marshal(convosResp)
-	ms.cache.Do(
-		ctx,
-		ms.cache.B().Set().Key(convosKey(user_id)).Value(string(bd)).Build(),
+	results := ms.cache.DoMulti(ctx,
+		ms.cache.B().Get().Key(convosKey(userID)).Build(),
+		// Earlier versions cached convos without it.
+		ms.cache.B().Expire().Key(convosKey(userID)).Seconds(int64(convosTTL.Seconds())).Nx().Build(),
 	)
+	cached, err := results[0].AsBytes()
+	if err == nil && validConvos(cached) {
+		if cached == nil {
+			cached = []byte{} // No conversations, which isn't a miss.
+		}
+		return cached, ""
+	}
+	if err != nil && !valkey.IsValkeyNil(err) {
+		Logger().Error(fmt.Sprintf("Error retrieving convos in cache: %v", err))
+		return nil, ""
+	}
+
+	lease = uuid.NewString()
+	err = ms.cache.Do(ctx, ms.cache.B().Set().Key(convosLeaseKey(userID)).Value(lease).Ex(convosLeaseTTL).Build()).Error()
+	if err != nil {
+		Logger().Error(fmt.Sprintf("Error preparing to cache convos: %v", err))
+		return nil, ""
+	}
+	return nil, lease
+}
+
+// validConvos checks that it's a list of conversations, without decoding them.
+func validConvos(encoded []byte) bool {
+	for len(encoded) > 0 {
+		num, typ, n := protowire.ConsumeTag(encoded)
+		if n < 0 || num != 1 || typ != protowire.BytesType {
+			return false
+		}
+		encoded = encoded[n:]
+		if n = protowire.ConsumeFieldValue(num, typ, encoded); n < 0 {
+			return false
+		}
+		encoded = encoded[n:]
+	}
+	return true
+}
+
+// convosToCache saves encoded convos to the cache for faster retrieval.
+func (ms *messageStore) convosToCache(ctx context.Context, encoded []byte, userID int32, lease string) {
+	ctx, cancel := context.WithTimeout(ctx, cacheTimeout)
+	defer cancel()
+	err := cacheConvosScript.Exec(ctx, ms.cache,
+		[]string{convosKey(userID), convosLeaseKey(userID)},
+		[]string{lease, valkey.BinaryString(encoded), strconv.Itoa(int(convosTTL.Seconds()))},
+	).Error()
+	if err != nil {
+		Logger().Error(fmt.Sprintf("Error caching convos: %v", err))
+	}
 }
 
 // toWireFormat simply serializes the ipc messages to wire-format in []byte.

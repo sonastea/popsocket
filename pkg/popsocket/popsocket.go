@@ -74,6 +74,7 @@ type PopSocket struct {
 	unregister chan *Client
 	// done is closed when nothing manages the connections anymore.
 	done        <-chan struct{}
+	deliveries  [256]atomic.Uint64
 	clientCount atomic.Int64
 	mu          sync.RWMutex
 }
