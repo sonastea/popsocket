@@ -2,6 +2,7 @@ package popsocket
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -271,6 +272,63 @@ func TestConvosPostgresLargeInbox(t *testing.T) {
 		for i, msg := range conv.Messages {
 			if msg.Convid != conv.Convid || (msg.Content == nil) != (want[i] == nil) || msg.GetContent() != (&ipc.Message{Content: want[i]}).GetContent() {
 				t.Fatalf("%s: message %d of %q has %d bytes, or is different", conv.Convid, i, msg.Convid, len(msg.GetContent()))
+			}
+		}
+	}
+}
+
+func TestConvosPostgresLimitedInbox(t *testing.T) {
+	pool, _, cache := newConvosPostgres(t)
+	// Many at the same time, those are in the order of their id. The oldest one
+	// has the highest id.
+	if _, err := pool.Exec(t.Context(), `
+		DELETE FROM "Message";
+		INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
+			SELECT 'other', 1, 2, i, '2026-01-01'::timestamptz + i / 40 * interval '1 hour', false, i >= 10 AND i < 118
+			FROM generate_series(0, 119) i;
+		INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read) VALUES
+			('other', 2, 1, 'mine', '2025-01-01', false, false),
+			('self', 1, 1, 'note', '2026-01-01', true, false);
+	`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		limited     bool
+		first, want int
+	}{{true, 70, inboxMessages}, {false, 0, 121}} {
+		// Another cache for each, it doesn't know which of them it has.
+		if err := cache.Do(t.Context(), cache.B().Flushall().Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+		convos, err := NewMessageStore(cache, pool, WithLimitedInbox(tc.limited)).Convos(t.Context(), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(convos.Conversations) != 2 {
+			t.Fatalf("limited %t: got %d conversations, want 2", tc.limited, len(convos.Conversations))
+		}
+		for _, conv := range convos.Conversations {
+			if conv.Convid == "self" {
+				if len(conv.Messages) != 1 || conv.Unread != 0 {
+					t.Errorf("limited %t: %d notes, %d unread", tc.limited, len(conv.Messages), conv.Unread)
+				}
+				continue
+			}
+			// Also counts the ones that are too old to be in it.
+			if len(conv.Messages) != tc.want || conv.Unread != 12 {
+				t.Fatalf("limited %t: %d messages, %d unread; want %d, 12", tc.limited, len(conv.Messages), conv.Unread, tc.want)
+			}
+			messages := conv.Messages
+			if !tc.limited {
+				if messages[0].GetContent() != "mine" {
+					t.Errorf("oldest message = %q", messages[0].GetContent())
+				}
+				messages = messages[1:]
+			}
+			for i, msg := range messages {
+				if want := strconv.Itoa(tc.first + i); msg.GetContent() != want {
+					t.Fatalf("limited %t: message %d = %q, want %q", tc.limited, i, msg.GetContent(), want)
+				}
 			}
 		}
 	}

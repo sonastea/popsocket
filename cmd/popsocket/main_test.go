@@ -56,6 +56,21 @@ func TestRunMissingConfiguration(t *testing.T) {
 	}
 }
 
+func TestLoadLimitInbox(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "false": false, "true": true, "1": true} {
+		t.Setenv("LIMIT_INBOX", value)
+		if got, err := loadLimitInbox(); got != want || err != nil {
+			t.Errorf("%q: %t, %v; want %t", value, got, err, want)
+		}
+	}
+	t.Setenv("LIMIT_INBOX", "50")
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/popsocket_test")
+	t.Setenv("SESSION_SECRET_KEY", "test-secret")
+	if err := Run(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "LIMIT_INBOX") {
+		t.Errorf("Run = %v, want an error about LIMIT_INBOX", err)
+	}
+}
+
 func TestRunInvalidDatabaseURL(t *testing.T) {
 	t.Setenv("DATABASE_URL", "invalid-conn-string")
 	t.Setenv("SESSION_SECRET_KEY", "test-secret")

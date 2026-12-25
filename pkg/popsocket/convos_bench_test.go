@@ -19,6 +19,7 @@ func BenchmarkConvosPostgres(b *testing.B) {
 				`ALTER TABLE "Message" ALTER "convId" TYPE uuid USING "convId"::uuid`,
 				`CREATE INDEX ON "_ConversationToUser" ("B")`,
 				`CREATE INDEX ON "Message" ("convId", "createdAt")`,
+				`CREATE INDEX ON "Message" ("recipientId", read)`,
 				`INSERT INTO "User" SELECT i, 'user' || i, 'User ' || i, 'photo.png' FROM generate_series(3, 200) i`,
 				fmt.Sprintf(`INSERT INTO "Conversation" (convid) SELECT gen_random_uuid() FROM generate_series(1, %d)`, size.convos),
 				`INSERT INTO "_ConversationToUser" SELECT id, unnest(ARRAY[1, id + 2]) FROM "Conversation"`,
@@ -40,20 +41,21 @@ func BenchmarkConvosPostgres(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			store := NewMessageStore(nil, pool)
-			load := func() []byte {
-				encoded, err := store.queryConvos(b.Context(), 1)
-				if err != nil {
-					b.Fatal(err)
-				}
-				return wrapConvos(encoded)
+			for _, limited := range []bool{false, true} {
+				b.Run(fmt.Sprintf("limited=%t", limited), func(b *testing.B) {
+					store := NewMessageStore(nil, pool, WithLimitedInbox(limited))
+					b.ReportAllocs()
+					size := 0
+					for b.Loop() {
+						encoded, err := store.queryConvos(b.Context(), 1)
+						if err != nil {
+							b.Fatal(err)
+						}
+						size = len(wrapConvos(encoded))
+					}
+					b.ReportMetric(float64(size), "inbox-bytes")
+				})
 			}
-			b.ReportAllocs()
-			size := 0
-			for b.Loop() {
-				size = len(load())
-			}
-			b.ReportMetric(float64(size), "inbox-bytes")
 		})
 	}
 }

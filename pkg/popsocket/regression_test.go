@@ -99,7 +99,7 @@ func (b *fakeBatch) Query() (pgx.Rows, error) {
 }
 
 func TestConvosDatabaseErrorIsNotAnEmptyInbox(t *testing.T) {
-	for failAt, name := range map[int]string{1: "conversations", 2: "messages"} {
+	for failAt, name := range map[int]string{1: "conversations", 2: "messages", 3: "unread"} {
 		t.Run(name, func(t *testing.T) {
 			server, cache := newTestCache(t)
 			database := mock_db.New(t)

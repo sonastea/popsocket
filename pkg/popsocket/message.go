@@ -10,7 +10,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
@@ -32,7 +31,13 @@ type MessageService struct {
 type messageStore struct {
 	cache valkey.Client
 	db    db.DB
+	// limitInbox is whether convos only have the latest inboxMessages each.
+	limitInbox bool
 }
+
+// inboxMessages is how many messages of each conversation are in a limited inbox.
+// kpoppop gets older ones by itself, unless there are fewer than this.
+const inboxMessages = 50
 
 const (
 	// convosTTL limits how long a changed name or photo isn't there yet, kpoppop
@@ -65,12 +70,24 @@ func NewMessageService(store MessageStore) MessageService {
 	}
 }
 
-// NewMessageStore creates a new instance of sessionStore.
-func NewMessageStore(cache valkey.Client, db db.DB) *messageStore {
-	return &messageStore{
+type messageStoreOption func(ms *messageStore)
+
+// WithLimitedInbox leaves older messages out of convos. Only for a kpoppop that
+// gets those when somebody scrolls up, others can't show them anymore.
+func WithLimitedInbox(limited bool) messageStoreOption {
+	return func(ms *messageStore) { ms.limitInbox = limited }
+}
+
+// NewMessageStore creates a new instance of messageStore.
+func NewMessageStore(cache valkey.Client, db db.DB, opts ...messageStoreOption) *messageStore {
+	ms := &messageStore{
 		cache: cache,
 		db:    db,
 	}
+	for _, opt := range opts {
+		opt(ms)
+	}
+	return ms
 }
 
 // Convos retrieves user's conversations and messages in the cache or the database on a cache miss.
@@ -110,6 +127,16 @@ const (
 	messagesField      protowire.Number = 7
 )
 
+// messageIDField is the number of id in Message, which ipc.Message doesn't have
+// until kpoppop-grpc is updated. It's the same in wire-format.
+const messageIDField protowire.Number = 10
+
+// setMessageID sets the id of a message, and removes any other unknown field.
+func setMessageID(msg *ipc.Message, id int64) {
+	b := protowire.AppendTag(make([]byte, 0, 8), messageIDField, protowire.VarintType)
+	msg.ProtoReflect().SetUnknown(protowire.AppendVarint(b, uint64(id)))
+}
+
 // Encoded messages are put together in chunks, which are larger for an inbox that
 // turns out to be large.
 const (
@@ -140,13 +167,26 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		JOIN "User" u ON u.id = other."B"
 		WHERE me."B" = $1
 		ORDER BY c.id, u.id = $1, u.id`, userID)
+	var limit *int // Without one, it's all of them.
+	if ms.limitInbox {
+		limit = new(inboxMessages)
+	}
 	batch.Queue(`
-		SELECT m."convId", m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf", m.read
+		SELECT m."convId", m.id, m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf", m.read
 		FROM "_ConversationToUser" me
 		JOIN "Conversation" c ON c.id = me."A"
-		JOIN "Message" m ON m."convId" = c.convid
+		CROSS JOIN LATERAL (
+			SELECT * FROM "Message" WHERE "convId" = c.convid
+			ORDER BY "createdAt" DESC, id DESC LIMIT $2::int
+		) m
 		WHERE me."B" = $1
-		ORDER BY m."convId", m."createdAt", m.id`, userID)
+		ORDER BY m."convId", m."createdAt", m.id`, userID, limit)
+	// Not only of the messages above, older ones can be unread too.
+	batch.Queue(`
+		SELECT "convId", count(*)
+		FROM "Message"
+		WHERE "recipientId" = $1 AND read = false AND "fromSelf" = false
+		GROUP BY "convId"`, userID)
 	results := ms.db.SendBatch(ctx, batch)
 	defer func() { _ = results.Close() }()
 
@@ -181,10 +221,11 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		chunk     []byte
 		last      *queriedConvo
 		msg       ipc.Message
+		id        int64
 		content   pgtype.Text
 		createdAt time.Time
 	)
-	row := []any{nil, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read}
+	row := []any{nil, &id, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read}
 	for rows.Next() {
 		if err := rows.Scan(row...); err != nil {
 			return nil, fmt.Errorf("scanning message: %w", err)
@@ -195,6 +236,7 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		if conv == nil || conv.Id == userID && !msg.FromSelf {
 			continue
 		}
+		setMessageID(&msg, id)
 		msg.Convid = conv.Convid
 		msg.Content = nil
 		if content.Valid {
@@ -223,13 +265,28 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		}
 		conv.size += size
 		last = conv
-
-		if !msg.Read && !msg.FromSelf && msg.To == userID {
-			conv.Unread++
-		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterating messages: %w", err)
+	}
+
+	unread, err := results.Query()
+	if err != nil {
+		return nil, fmt.Errorf("querying unread messages: %w", err)
+	}
+	defer unread.Close()
+	for unread.Next() {
+		var count int32
+		if err := unread.Scan(nil, &count); err != nil {
+			return nil, fmt.Errorf("scanning unread messages: %w", err)
+		}
+		// Like above, those of others aren't in the one with only the user.
+		if conv := byConvid[string(unread.RawValues()[0])]; conv != nil && conv.Id != userID {
+			conv.Unread = count
+		}
+	}
+	if err := unread.Err(); err != nil {
+		return nil, fmt.Errorf("iterating unread messages: %w", err)
 	}
 
 	// kpoppop sorts by the latest message, so there has to be one.
@@ -284,17 +341,23 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 		ORDER BY member.id
 		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
 
-	var saved int64
+	var id int64
+	saved := false
 	batch.Queue(`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
 		SELECT c.convid, $2::int, $3::int, $4::text, $5::timestamptz, $6::boolean, $7::boolean
 		FROM "Conversation" c
 		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
 		JOIN "_ConversationToUser" recipient ON recipient."A" = c.id AND recipient."B" = $2::int
-		WHERE c.convid = $1`,
+		WHERE c.convid = $1
+		RETURNING id`,
 		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
-	).Exec(func(tag pgconn.CommandTag) error {
-		saved = tag.RowsAffected()
-		return nil
+	).QueryRow(func(row pgx.Row) error {
+		err := row.Scan(&id)
+		saved = err == nil
+		if db.IsNoRows(err) {
+			return nil
+		}
+		return err
 	})
 
 	var displayName, photo, username *string
@@ -313,9 +376,10 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	if err := ms.db.SendBatch(ctx, batch).Close(); err != nil {
 		return nil, err
 	}
-	if saved == 0 {
+	if !saved {
 		return nil, ErrNotInConversation
 	}
+	setMessageID(msg, id)
 
 	if !msg.FromSelf {
 		msg.FromPhoto = photo
