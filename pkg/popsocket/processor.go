@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/google/uuid"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -71,7 +70,6 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	parsed.Message.FromSelf = parsed.Message.To == parsed.Message.From
 	parsed.Message.Read = false
 	sanitizeCreatedAt(parsed.Message)
-	sanitizeConvid(parsed.Message)
 
 	// Browsers try to decode what they get as an event first, so nobody can be
 	// able to send somebody else a message that looks like one. Unknown fields can
@@ -160,15 +158,6 @@ func sanitizeCreatedAt(message *ipc.Message) {
 
 	if createdAt.After(now) {
 		message.CreatedAt = now.Format(time.RFC3339)
-	}
-}
-
-// sanitizeConvid ensures regular messages contain a convid to properly process them.
-// A missing one means that a new conversation will be created.
-func sanitizeConvid(message *ipc.Message) {
-	if message.Convid == "" {
-		convid := uuid.New()
-		message.Convid = convid.String()
 	}
 }
 

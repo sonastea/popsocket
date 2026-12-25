@@ -186,6 +186,12 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) (*ipc.Con
 
 // Save upserts a Conversations between users and adds or updates connected messages to the db.
 func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error) {
+	if msg.Convid == "" {
+		if err := ms.startConversation(ctx, msg); err != nil {
+			return nil, err
+		}
+	}
+
 	// Everything is in one batch, for a single round trip. It isn't in an explicit
 	// transaction, but PostgreSQL still rolls back all of it when a statement fails.
 	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, 4)}
@@ -250,6 +256,30 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	}
 
 	return msg, nil
+}
+
+// startConversation sets the convid to the one both users already have, or else to
+// a new one. They can send several messages before they know it.
+func (ms *messageStore) startConversation(ctx context.Context, msg *ipc.Message) error {
+	batch := &pgx.Batch{}
+	// Statements after this one see what somebody else did while it waited.
+	batch.Queue(`SELECT pg_advisory_xact_lock(least($1::int, $2::int), greatest($1::int, $2::int))`, msg.From, msg.To)
+	const between = `
+		SELECT c.id, c.convid
+		FROM "_ConversationToUser" me
+		JOIN "Conversation" c ON c.id = me."A"
+		WHERE me."B" = $1::int
+			AND EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id AND "B" = $2::int)
+			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id AND "B" NOT IN ($1::int, $2::int))`
+	batch.Queue(`WITH created AS (
+			INSERT INTO "Conversation" (convid) SELECT $3 WHERE NOT EXISTS (`+between+`) RETURNING id
+		)
+		INSERT INTO "_ConversationToUser" ("A", "B")
+		SELECT created.id, member.id FROM created, (SELECT $1::int UNION SELECT $2::int) AS member(id)`,
+		msg.From, msg.To, uuid.NewString())
+	batch.Queue(`SELECT convid::text FROM (`+between+`) AS existing ORDER BY id LIMIT 1`, msg.From, msg.To).
+		QueryRow(func(row pgx.Row) error { return row.Scan(&msg.Convid) })
+	return ms.db.SendBatch(ctx, batch).Close()
 }
 
 // UpdateAsRead updates the message's read status in the `ContentMarkAsRead` as read in the database.
