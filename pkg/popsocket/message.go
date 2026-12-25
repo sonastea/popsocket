@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
 	"github.com/valkey-io/valkey-go"
@@ -30,6 +31,9 @@ type messageStore struct {
 }
 
 const CONVERSATION_TTL = 604800 // 7 days in seconds
+
+// ErrNotInConversation is returned when either user isn't in the conversation.
+var ErrNotInConversation = errors.New("sender or recipient isn't in the conversation")
 
 // NewMessageService creates a new instance of MessageService.
 func NewMessageService(store MessageStore) MessageService {
@@ -220,16 +224,33 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	batch.Queue(`INSERT INTO "Conversation" (convid) VALUES ($1)
 		ON CONFLICT (convid) DO NOTHING`, msg.Convid)
 
+	// Only those who are in a conversation can send to it, and only to each other.
+	// Otherwise knowing its id would be enough to join it and read everything.
+	// It's in order, so that two users who add each other don't deadlock.
 	batch.Queue(`INSERT INTO "_ConversationToUser" ("A", "B")
 		SELECT c.id, member.id
-		FROM "Conversation" c CROSS JOIN (VALUES ($2::int), ($3::int)) AS member(id)
+		FROM "Conversation" c
+		CROSS JOIN LATERAL (
+			SELECT ARRAY(SELECT cu."B" FROM "_ConversationToUser" cu WHERE cu."A" = c.id) AS ids
+		) AS existing
+		CROSS JOIN (VALUES ($2::int), ($3::int)) AS member(id)
 		WHERE c.convid = $1
+			AND (existing.ids <@ ARRAY[$2::int] OR existing.ids @> ARRAY[$2::int, $3::int])
+		ORDER BY member.id
 		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
 
-	batch.Queue(`
-		INSERT INTO "Message" ("convId", "recipientId","userId", content, "createdAt", "fromSelf", read)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read)
+	var saved int64
+	batch.Queue(`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
+		SELECT c.convid, $2::int, $3::int, $4::text, $5::timestamptz, $6::boolean, $7::boolean
+		FROM "Conversation" c
+		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
+		JOIN "_ConversationToUser" recipient ON recipient."A" = c.id AND recipient."B" = $2::int
+		WHERE c.convid = $1`,
+		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
+	).Exec(func(tag pgconn.CommandTag) error {
+		saved = tag.RowsAffected()
+		return nil
+	})
 
 	var displayName, photo, username *string
 	if !msg.FromSelf {
@@ -246,6 +267,9 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 
 	if err := ms.db.SendBatch(ctx, batch).Close(); err != nil {
 		return nil, err
+	}
+	if saved == 0 {
+		return nil, ErrNotInConversation
 	}
 
 	if !msg.FromSelf {

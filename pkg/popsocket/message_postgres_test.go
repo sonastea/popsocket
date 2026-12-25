@@ -426,3 +426,55 @@ func TestMessageStoreSavePostgresMissingSender(t *testing.T) {
 	counts.assertRoundTrips(t, 1)
 	assertSaveRows(t, pool, 1, 2, 1)
 }
+
+func TestMessageStoreSavePostgresOnlyInOwnConversations(t *testing.T) {
+	pool, _ := newSavePostgres(t)
+	if _, err := pool.Exec(t.Context(), `INSERT INTO "User" VALUES (3, 'stranger', NULL, NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	store := NewMessageStore(nil, pool)
+	if _, err := store.Save(t.Context(), saveTestMessage("conversation")); err != nil {
+		t.Fatal(err)
+	}
+	for _, to := range []int32{1, 2, 3} {
+		msg := saveTestMessage("conversation")
+		msg.From, msg.To, msg.FromSelf = 3, to, to == 3
+		if saved, err := store.Save(t.Context(), msg); saved != nil || !errors.Is(err, ErrNotInConversation) {
+			t.Errorf("Save to %d = %v, %v; want ErrNotInConversation", to, saved, err)
+		}
+	}
+	assertSaveRows(t, pool, 1, 2, 1)
+	invite := saveTestMessage("conversation") // Would show 3 what 1 and 2 said
+	invite.To = 3
+	if saved, err := store.Save(t.Context(), invite); saved != nil || !errors.Is(err, ErrNotInConversation) {
+		t.Errorf("Save to an outsider = %v, %v; want ErrNotInConversation", saved, err)
+	}
+	assertSaveRows(t, pool, 1, 2, 1)
+	reply := saveTestMessage("conversation")
+	reply.From, reply.To = 2, 1
+	if _, err := store.Save(t.Context(), reply); err != nil {
+		t.Fatal(err)
+	}
+	assertSaveRows(t, pool, 1, 2, 2)
+}
+
+func TestMessageStoreSavePostgresDoesNotDeadlock(t *testing.T) {
+	pool, _ := newSavePostgres(t)
+	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT 'c' || i FROM generate_series(0, 199) i`); err != nil {
+		t.Fatal(err)
+	}
+	store := NewMessageStore(nil, pool)
+	for i := range 200 {
+		var wg sync.WaitGroup
+		for _, from := range []int32{1, 2} {
+			wg.Go(func() {
+				msg := saveTestMessage(fmt.Sprintf("c%d", i))
+				msg.From, msg.To = from, 3-from
+				if _, err := store.Save(t.Context(), msg); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+}
