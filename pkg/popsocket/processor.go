@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -71,6 +72,15 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	parsed.Message.Read = false
 	sanitizeCreatedAt(parsed.Message)
 	sanitizeConvid(parsed.Message)
+
+	// Browsers try to decode what they get as an event first, so nobody can be
+	// able to send somebody else a message that looks like one. Unknown fields can
+	// be those of an event, and a backspace is the first byte of one.
+	parsed.Message.ProtoReflect().SetUnknown(nil)
+	if strings.ContainsRune(parsed.Message.GetContent(), '\b') {
+		p.LogWarn("Rejected message that can look like an event", "clientID", client.ID())
+		return
+	}
 
 	// Disconnecting doesn't undo sending it.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
