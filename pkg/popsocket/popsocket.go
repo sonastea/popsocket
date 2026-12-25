@@ -31,6 +31,12 @@ const (
 
 	// idleTimeout sets the maximum amount of time to wait for the next request.
 	idleTimeout = 60 * time.Second
+
+	// queryTimeout is how long a request to the database can take.
+	queryTimeout = 10 * time.Second
+
+	// saveTimeout is shorter than kpoppop waits for a message to be saved.
+	saveTimeout = 5 * time.Second
 )
 
 var (
@@ -286,8 +292,9 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 	client := newClient(r.Context(), r.Header.Get("Sec-Websocket-Key"), conn)
 	client.Conn().SetReadLimit(MaxMessageSize)
 
-	p.register <- client
 	ctx, cancel := context.WithCancelCause(context.Background())
+
+	p.register <- client
 
 	go p.messageReceiver(ctx, client, cancel)
 	go p.messageSender(ctx, client)

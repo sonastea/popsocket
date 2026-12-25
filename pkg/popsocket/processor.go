@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/google/uuid"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -40,7 +41,8 @@ type ParsedMessage struct {
 func (p *PopSocket) handleMessages(ctx context.Context, client client, recv []byte) {
 	parsed, err := parseMessage(recv)
 	if err != nil {
-		p.LogError("[PARSE ERROR] " + err.Error() + " " + string(recv))
+		// Without what it says, messages are private.
+		p.LogError("[PARSE ERROR] "+err.Error(), "clientID", client.ID(), "length", len(recv))
 		return
 	}
 
@@ -56,17 +58,23 @@ func (p *PopSocket) handleMessages(ctx context.Context, client client, recv []by
 func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, parsed *ParsedMessage) {
 	// Never trust the sender in the message, it could be anyone.
 	parsed.Message.From = client.ID()
+	parsed.Message.FromSelf = parsed.Message.To == parsed.Message.From
+	parsed.Message.Read = false
 	sanitizeCreatedAt(parsed.Message)
 	sanitizeConvid(parsed.Message)
 
-	m, err := p.messageStore.Save(ctx, parsed.Message)
+	// Disconnecting doesn't undo sending it.
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+	m, err := p.messageStore.Save(saveCtx, parsed.Message)
+	// Every message makes the cached convos of both users stale, not only the
+	// first one. After saving, so that they can't be cached again without it.
+	// Also after an error, it can still have been saved.
+	p.delConvosCache(ctx, parsed.Message.To, parsed.Message.From)
 	if err != nil {
 		p.LogError("Problem saving message: " + err.Error())
 		return
 	}
-	// Every message makes the cached convos of both users stale, not only the
-	// first one. After saving, so that they can't be cached again without it.
-	p.delConvosCache(ctx, m.To, m.From)
 
 	cleanRecv := toWireFormat(m)
 	go p.processRegularMessage(cleanRecv, m)
@@ -152,12 +160,13 @@ func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *i
 	case ipc.EventType_CONVERSATIONS:
 		p.conversations(ctx, client)
 	case ipc.EventType_MARK_AS_READ:
-		if client.ID() != m.GetReqRead().To {
+		req := m.GetReqRead()
+		if req == nil || client.ID() != req.To {
 			return
 		}
-		p.read(ctx, client, m.GetReqRead())
+		p.read(ctx, client, req)
 	default:
-		p.LogWarn("[UNHANDLED EventMessage] " + m.String())
+		p.LogWarn("[UNHANDLED EventMessage]", "event", m.Event.String())
 	}
 }
 
@@ -208,18 +217,23 @@ func (p *PopSocket) connect(client client) {
 
 // conversations calls to the message store to retrieve the user's convos.
 func (p *PopSocket) conversations(ctx context.Context, client client) {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+
 	result, err := p.messageStore.Convos(ctx, client.ID())
 	if err != nil {
-		p.LogError("Error getting client's conversations: %v", err)
+		p.LogError("Error getting client's conversations", "clientID", client.ID(), "error", err)
+		// Without a response the client would keep waiting, it asks again when
+		// it reconnects.
+		if conn := client.Conn(); conn != nil {
+			go func() { _ = conn.Close(websocket.StatusTryAgainLater, "Unable to get conversations.") }()
+		}
+		return
 	}
 
 	message := &ipc.EventMessage{
-		Event: ipc.EventType_CONVERSATIONS,
-		Content: &ipc.EventMessage_RespConvos{
-			RespConvos: &ipc.ContentConversationsResponse{
-				Conversations: result.Conversations,
-			},
-		},
+		Event:   ipc.EventType_CONVERSATIONS,
+		Content: &ipc.EventMessage_RespConvos{RespConvos: result},
 	}
 
 	if err := p.writeEventMessage(client, message); err != nil {
@@ -246,12 +260,15 @@ func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int
 // read handles the logic of marking a message as read by calling to
 // messageStore.UpdateAsRead and invalidating any cache in case of stale convos.
 func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkAsRead) {
-	result, err := p.messageStore.UpdateAsRead(ctx, m)
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
+	defer cancel()
+	result, err := p.messageStore.UpdateAsRead(readCtx, m)
+	p.delConvosCache(ctx, m.To, m.From)
 	if err != nil {
-		p.LogWarn(err.Error(), result)
+		p.LogWarn("Error marking messages as read", "clientID", client.ID(), "error", err)
+		return
 	}
 
-	p.delConvosCache(ctx, m.To, m.From)
 	message := &ipc.EventMessage{
 		Event: ipc.EventType_MARK_AS_READ,
 		Content: &ipc.EventMessage_RespRead{
