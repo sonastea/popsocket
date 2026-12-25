@@ -4,6 +4,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -39,7 +40,7 @@ func DecodeCookie(str string, secret string) (string, error) {
 	}
 
 	if !strings.HasPrefix(decodedValue, "s:") {
-		return decodedValue, nil
+		return "", errors.New("session cookie isn't signed")
 	}
 
 	signedValue := decodedValue[2:]
@@ -53,7 +54,7 @@ func DecodeCookie(str string, secret string) (string, error) {
 	signature := parts[1]
 
 	if ok := CalculateHMAC(originalSID, secret, signature); !ok {
-		return "", fmt.Errorf("unable to calculate HMAC: %w", err)
+		return "", errors.New("session cookie has an invalid signature")
 	}
 
 	return originalSID, nil
