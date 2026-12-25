@@ -80,6 +80,14 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 		return
 	}
 
+	to, from := p.savingFor(parsed.Message.To), p.savingFor(client.ID())
+	to.Add(1)
+	from.Add(1)
+	defer func() {
+		to.Add(-1)
+		from.Add(-1)
+	}()
+
 	// Disconnecting doesn't undo sending it.
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
@@ -226,7 +234,7 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	const attempts = 3
+	const attempts = 10
 	var err error
 	for attempt := 1; attempt <= attempts; attempt++ {
 		delivered := p.delivered(client.ID()).Load()
@@ -236,10 +244,11 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 		}
 
 		// These replace what the client has, including a message that arrived since
-		// they were read. Get them again if there is one. Nothing is delivered
-		// while holding the lock.
+		// they were read. One that is about to arrive would show twice. Get them
+		// again in both cases. Nothing is delivered while holding the lock.
 		p.mu.Lock()
-		current := attempt == attempts || p.delivered(client.ID()).Load() == delivered
+		current := attempt == attempts ||
+			p.delivered(client.ID()).Load() == delivered && p.savingFor(client.ID()).Load() == 0
 		if current {
 			p.enqueue(client, encoded)
 		}
@@ -247,6 +256,7 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 		if current {
 			return
 		}
+		time.Sleep(time.Duration(attempt) * 5 * time.Millisecond)
 	}
 
 	if err != nil {
@@ -263,6 +273,12 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 // counter, which only means that convos are read again when they didn't have to.
 func (p *PopSocket) delivered(userID int32) *atomic.Uint64 {
 	return &p.deliveries[uint32(userID)%uint32(len(p.deliveries))]
+}
+
+// savingFor counts messages to or from the user that are being saved, shared in
+// the same way.
+func (p *PopSocket) savingFor(userID int32) *atomic.Int64 {
+	return &p.saving[uint32(userID)%uint32(len(p.saving))]
 }
 
 // convosEncoder is a MessageStore that has convos in wire-format, which don't
@@ -330,11 +346,36 @@ func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int
 	if from_id != to_id {
 		cmds = append(cmds, p.Valkey.B().Del().Key(convosKey(from_id), convosLeaseKey(from_id)).Build().ToRetryable())
 	}
-	for _, result := range p.Valkey.DoMulti(ctx, cmds...) {
+	for i, result := range p.Valkey.DoMulti(ctx, cmds...) {
 		if err := result.Error(); err != nil {
 			p.LogError("Error clearing cached convos", "error", err)
+			p.clearConvosLater([]int32{to_id, from_id}[i])
 		}
 	}
+}
+
+// clearConvosLater tries again until it works, or what was cached has expired.
+func (p *PopSocket) clearConvosLater(userID int32) {
+	if _, waiting := p.uncleared.LoadOrStore(userID, struct{}{}); waiting {
+		return
+	}
+	go func() {
+		for deadline := time.Now().Add(convosTTL); time.Now().Before(deadline); {
+			time.Sleep(time.Second)
+			// Before removing them, another message after this needs its own attempt.
+			p.uncleared.Delete(userID)
+			ctx, cancel := context.WithTimeout(context.Background(), cacheTimeout)
+			err := p.Valkey.Do(ctx, p.Valkey.B().Del().Key(convosKey(userID), convosLeaseKey(userID)).Build()).Error()
+			cancel()
+			if err == nil || errors.Is(err, valkey.ErrClosing) {
+				return
+			}
+			if _, waiting := p.uncleared.LoadOrStore(userID, struct{}{}); waiting {
+				return
+			}
+		}
+		p.uncleared.Delete(userID)
+	}()
 }
 
 // read handles the logic of marking a message as read by calling to

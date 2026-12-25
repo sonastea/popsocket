@@ -2,6 +2,7 @@ package popsocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,9 @@ const sendQueueSize = 128
 // maxQueuedBytes is how much can wait for a client, for the same reason. A single
 // message can be larger, inboxes don't have a limit.
 const maxQueuedBytes = 16 << 20
+
+// minBytesPerSecond is the slowest connection that can still get a large inbox.
+const minBytesPerSecond = 64 << 10
 
 type client interface {
 	Conn() *websocket.Conn
@@ -36,7 +40,10 @@ type Client struct {
 	lastActive atomic.Int64
 	// queued is the number of bytes waiting to be sent.
 	queued atomic.Int64
-	UserID int32 `json:"userId,omitempty"`
+	// writing is whether something is being sent, which has its own timeout. Pings
+	// have to wait for it.
+	writing atomic.Bool
+	UserID  int32 `json:"userId,omitempty"`
 	// throttled is whether it was slowed down before.
 	throttled bool
 }
@@ -47,7 +54,7 @@ func (c *Client) setActive() {
 
 // isActive reports whether something was received or sent recently.
 func (c *Client) isActive() bool {
-	return time.Since(time.Unix(0, c.lastActive.Load())) < pingTimeout
+	return c.writing.Load() || time.Since(time.Unix(0, c.lastActive.Load())) < pingTimeout
 }
 
 // reserve reports whether a message fits in the queue, and counts it if so.
@@ -134,7 +141,12 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 		if client.release != nil {
 			client.release()
 		}
-		_ = client.Conn().Close(websocket.StatusNormalClosure, "Client disconnected")
+		status := websocket.StatusNormalClosure
+		if errors.Is(context.Cause(ctx), errSessionExpired) {
+			// kpoppop does nothing after a normal closure, as if it still works.
+			status = websocket.StatusPolicyViolation
+		}
+		_ = client.Conn().Close(status, "Client disconnected")
 	}()
 
 	for {
@@ -166,6 +178,11 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 	}
 }
 
+// sendTimeout is how long sending a message of a size can take.
+func sendTimeout(size int) time.Duration {
+	return writeTimeout + time.Duration(size)*time.Second/minBytesPerSecond
+}
+
 // messageSender dispatches messages from the PopSocket server to the associated client.
 func (p *PopSocket) messageSender(ctx context.Context, client *Client) {
 	for {
@@ -176,14 +193,17 @@ func (p *PopSocket) messageSender(ctx context.Context, client *Client) {
 			if !ok {
 				return
 			}
+			client.queued.Add(-int64(len(message)))
 			client.setActive()
-			writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+			client.writing.Store(true)
+			writeCtx, cancel := context.WithTimeout(ctx, sendTimeout(len(message)))
 			err := client.Conn().Write(writeCtx, websocket.MessageBinary, message)
 			// Cancel immediately instead of deferring: a defer inside this
 			// loop would pile up one live timer per sent message until the
 			// sender exits.
 			cancel()
-			client.queued.Add(-int64(len(message)))
+			client.setActive()
+			client.writing.Store(false)
 			if err != nil {
 				p.LogError("messageSender write error", "error", err.Error())
 				// Ends messageReceiver too, nothing can be sent to it anymore.

@@ -75,8 +75,12 @@ type PopSocket struct {
 	register   chan *Client
 	unregister chan *Client
 	// done is closed when nothing manages the connections anymore.
-	done        <-chan struct{}
-	deliveries  [256]atomic.Uint64
+	done <-chan struct{}
+	// uncleared has the users whose cached convos still have to be removed.
+	uncleared  sync.Map
+	deliveries [256]atomic.Uint64
+	// saving counts messages that can be in the inbox, but weren't delivered yet.
+	saving      [256]atomic.Int64
 	clientCount atomic.Int64
 	mu          sync.RWMutex
 }

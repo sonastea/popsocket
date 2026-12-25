@@ -183,3 +183,20 @@ func TestFirstMessageIsNotSentToAGroup(t *testing.T) {
 		t.Errorf("Save used conversation %q, %v for a note, want notes", note.Convid, err)
 	}
 }
+
+// Otherwise a tab that is still loading shows messages as unread that aren't.
+func TestConversationsIncludeReadMeanwhile(t *testing.T) {
+	p, connect := newChatPostgres(t)
+	loading, other := connect(1), connect(1)
+	reads := 0
+	store := &busyStore{after: func(int) {
+		if reads++; reads == 1 {
+			p.read(t.Context(), other, &ipc.ContentMarkAsRead{Convid: "x", To: 1, From: 2})
+		}
+	}}
+	p.MessageService = NewMessageService(store)
+	p.conversations(t.Context(), loading)
+	if reads != 2 {
+		t.Errorf("read conversations %d times, want again after the change", reads)
+	}
+}
