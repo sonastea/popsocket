@@ -38,6 +38,10 @@ const (
 
 	// saveTimeout is shorter than kpoppop waits for a message to be saved.
 	saveTimeout = 5 * time.Second
+
+	// shutdownTimeout is enough for a message that is being saved, and shorter
+	// than the 10s docker waits by default.
+	shutdownTimeout = 7 * time.Second
 )
 
 var (
@@ -63,12 +67,14 @@ type PopSocket struct {
 	Valkey valkey.Client
 	MessageService
 	SessionMiddleware
-	httpServer  *http.Server
-	logger      *slog.Logger
-	broadcast   chan []byte
-	clients     map[int32]map[string]client
-	register    chan *Client
-	unregister  chan *Client
+	httpServer *http.Server
+	logger     *slog.Logger
+	broadcast  chan []byte
+	clients    map[int32]map[string]client
+	register   chan *Client
+	unregister chan *Client
+	// done is closed when nothing manages the connections anymore.
+	done        <-chan struct{}
 	clientCount atomic.Int64
 	mu          sync.RWMutex
 }
@@ -186,10 +192,15 @@ func WithSessionMiddleware(middleware SessionMiddleware) option {
 
 // Start launches the PopSocket HTTP server and manages graceful shutdown.
 func (p *PopSocket) Start(ctx context.Context) error {
-	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGINT, syscall.SIGKILL)
-	defer cancel()
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	go p.manageConnections(ctx)
+	// Connections are still managed while shutting down.
+	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+	p.done = connCtx.Done()
+
+	go p.manageConnections(connCtx)
 
 	serverErrors := make(chan error, 1)
 
@@ -202,13 +213,54 @@ func (p *PopSocket) Start(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+		// A second signal stops it right away.
+		stop()
 		p.logger.Info("Shutting down PopSocket server...")
-		shutdownCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(connCtx, shutdownTimeout)
 		defer cancel()
-		return p.httpServer.Shutdown(shutdownCtx)
-	case err := <-serverErrors:
-		cancel()
+		shutdown := make(chan error, 1)
+		go func() { shutdown <- p.httpServer.Shutdown(shutdownCtx) }()
+		// At the same time, an unfinished request can take until the timeout.
+		p.closeClients(shutdownCtx)
+		err := <-shutdown
+		// Those who were still connecting.
+		p.closeClients(shutdownCtx)
 		return err
+	case err := <-serverErrors:
+		return err
+	}
+}
+
+// closeClients disconnects everyone, and waits for the messages that are being
+// saved. Others that they sent but weren't read yet are lost, kpoppop shows that
+// those failed. http.Server.Shutdown doesn't know about websockets.
+func (p *PopSocket) closeClients(ctx context.Context) {
+	closing := make(map[client]struct{})
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		p.mu.RLock()
+		remaining := len(p.clients)
+		for _, conns := range p.clients {
+			for _, c := range conns {
+				if _, ok := closing[c]; ok || c.Conn() == nil {
+					continue
+				}
+				closing[c] = struct{}{}
+				// kpoppop reconnects after any status except a normal closure.
+				go func() { _ = c.Conn().Close(websocket.StatusGoingAway, "Server is restarting.") }()
+			}
+		}
+		p.mu.RUnlock()
+		if remaining == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			p.LogWarn("Shut down before everyone disconnected", "users", remaining)
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -296,7 +348,13 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 
-	p.register <- client
+	select {
+	case p.register <- client:
+	case <-p.done:
+		cancel(nil)
+		_ = conn.CloseNow()
+		return
+	}
 
 	go p.messageReceiver(ctx, client, cancel)
 	go p.messageSender(ctx, client)

@@ -3,6 +3,7 @@ package popsocket
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -197,6 +198,29 @@ func TestMessagesArriveInOrderOncePerTab(t *testing.T) {
 	}
 }
 
+func TestShutdownAsksClientsToReconnect(t *testing.T) {
+	p, dial := startSocketServer(t, &stubMessageStore{})
+	conn := dial(1)
+	writeProto(t, conn, &ipc.EventMessage{Event: ipc.EventType_CONNECT})
+	readFrame(t, conn)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		p.closeClients(ctx)
+	}()
+	ctx, cancel := context.WithTimeout(t.Context(), shutdownTimeout)
+	defer cancel()
+	if _, _, err := conn.Read(ctx); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Errorf("close error = %v, want %v", err, websocket.StatusGoingAway)
+	}
+	<-closed
+	if got := p.totalClients(); got != 0 {
+		t.Errorf("%d users are still connected", got)
+	}
+}
+
 func TestQueueLimitsBytes(t *testing.T) {
 	logger, _ := newTestLogger()
 	p := &PopSocket{logger: logger}
@@ -209,4 +233,48 @@ func TestQueueLimitsBytes(t *testing.T) {
 	if got := c.queued.Load(); got != maxQueuedBytes+1 {
 		t.Errorf("%d bytes in the queue, want %d", got, maxQueuedBytes+1)
 	}
+}
+
+func TestShutdownDoesNotWaitForUnfinishedRequest(t *testing.T) {
+	p, dial := startSocketServer(t, &stubMessageStore{})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	p.httpServer = &http.Server{Addr: addr, Handler: http.NewServeMux()}
+	client := dial(1)
+	writeProto(t, client, &ipc.EventMessage{Event: ipc.EventType_CONNECT})
+	readFrame(t, client)
+
+	// Start manages connections as well, which is fine for two of them.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() { defer close(stopped); _ = p.Start(ctx) }()
+	var unfinished net.Conn
+	for unfinished == nil {
+		if unfinished, err = net.Dial("tcp", addr); err != nil {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	defer unfinished.Close()
+	if _, err := unfinished.Write([]byte("GET / HTTP/1.1\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	cancel()
+	readCtx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	if _, _, err := client.Read(readCtx); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Errorf("close error = %v, want %v", err, websocket.StatusGoingAway)
+	}
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("asking to reconnect took %v", took)
+	}
+	unfinished.Close()
+	<-stopped
 }

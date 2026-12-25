@@ -111,7 +111,10 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 	defer func() {
 		cancel(nil)
 		p.LogInfo(fmt.Sprintf("Disconnected, context done for conn %s: client %d.", client.connID, client.ID()))
-		p.unregister <- client
+		select {
+		case p.unregister <- client:
+		case <-p.done:
+		}
 		_ = client.Conn().Close(websocket.StatusNormalClosure, "Client disconnected")
 	}()
 
