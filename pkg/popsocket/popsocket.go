@@ -20,8 +20,9 @@ import (
 )
 
 const (
-	// Maximum message size allowed from client.
-	MaxMessageSize = int64(1024)
+	// Maximum message size allowed from client. Sending more closes the connection.
+	// kpoppop allows 5,000 characters, which can be 3 bytes each.
+	MaxMessageSize = int64(16 << 10)
 
 	// writeTimeout sets the maximum duration before timing out writes of the response.
 	writeTimeout = 15 * time.Second
@@ -105,7 +106,7 @@ func New(valkey valkey.Client, opts ...option) (*PopSocket, error) {
 	}
 
 	ps := &PopSocket{
-		broadcast:  make(chan []byte, MaxMessageSize),
+		broadcast:  make(chan []byte),
 		clients:    make(map[int32]map[string]client),
 		limits:     newLimits(),
 		register:   make(chan *Client),

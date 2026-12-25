@@ -146,19 +146,9 @@ func hasEventField(recv []byte) bool {
 	return false
 }
 
-// sanitizeCreatedAt ensures regular messages have a reliable and nonspoofed timestamp.
+// sanitizeCreatedAt uses the time of the server, clocks of clients can be wrong.
 func sanitizeCreatedAt(message *ipc.Message) {
-	now := time.Now()
-	createdAt, err := time.Parse(time.RFC3339, message.CreatedAt)
-	if err != nil {
-		Logger().Error(fmt.Sprintf("Failed to parse CreatedAt timestamp: %v", err))
-		message.CreatedAt = now.Format(time.RFC3339)
-		return
-	}
-
-	if createdAt.After(now) {
-		message.CreatedAt = now.Format(time.RFC3339)
-	}
+	message.CreatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }
 
 func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *ipc.EventMessage) {
@@ -366,7 +356,13 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 		},
 	}
 
-	if err := p.writeEventMessage(client, message); err != nil {
-		p.LogError("read", "WriteError", err.Error())
+	// All tabs show how many are unread. Conversations that were read before this
+	// have to be read again, like for a message.
+	encoded := toWireFormat(message)
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	p.delivered(client.ID()).Add(1)
+	for _, c := range p.clients[client.ID()] {
+		p.enqueue(c, encoded)
 	}
 }

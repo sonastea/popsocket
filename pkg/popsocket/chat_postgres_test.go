@@ -3,6 +3,7 @@ package popsocket
 import (
 	"context"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -58,6 +59,47 @@ func TestFirstMessagesShareAConversation(t *testing.T) {
 	if len(convos.Conversations) != 1 || len(convos.Conversations[0].Messages) != 16 {
 		t.Errorf("got %d conversations, want 1 with 16 messages", len(convos.Conversations))
 	}
+}
+
+func TestSlowClockKeepsOrder(t *testing.T) {
+	p, connect := newChatPostgres(t)
+	a, b := connect(1), connect(2)
+	p.handleMessages(t.Context(), a, textTo(2, "", "question"))
+	msg := &ipc.Message{}
+	if err := proto.Unmarshal(<-b.send, msg); err != nil {
+		t.Fatal(err)
+	}
+	answer := "answer"
+	p.handleMessages(t.Context(), b, toWireFormat(&ipc.Message{
+		Convid: msg.Convid, To: 1, Content: &answer,
+		CreatedAt: time.Now().Add(-5 * time.Minute).UTC().Format(time.RFC3339),
+	}))
+	convos, err := p.messageStore.Convos(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := convos.Conversations[0].Messages[1].GetContent(); got != answer {
+		t.Errorf("latest message = %q, want the answer", got)
+	}
+}
+
+func TestReadReachesOtherTabs(t *testing.T) {
+	p, connect := newChatPostgres(t)
+	phone, laptop := connect(2), connect(2)
+	p.handleMessages(t.Context(), phone, toWireFormat(&ipc.EventMessage{
+		Event:   ipc.EventType_MARK_AS_READ,
+		Content: &ipc.EventMessage_ReqRead{ReqRead: &ipc.ContentMarkAsRead{Convid: "x", To: 2, From: 1}},
+	}))
+	if len(phone.send) != 1 || len(laptop.send) != 1 {
+		t.Errorf("phone got %d, laptop %d, want 1 each", len(phone.send), len(laptop.send))
+	}
+}
+
+func TestLongMessageIsDelivered(t *testing.T) {
+	_, connect := startSocketServer(t, &stubMessageStore{})
+	conn := connect(1)
+	writeProto(t, conn, textMessage(2, strings.Repeat("안", 340)))
+	readFrame(t, conn)
 }
 
 func TestMessagesCannotLookLikeEvents(t *testing.T) {
