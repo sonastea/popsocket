@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
 	"github.com/valkey-io/valkey-go"
@@ -92,13 +93,9 @@ func (ms *messageStore) encodedConvos(ctx context.Context, userID int32) ([]byte
 		return cached, nil
 	}
 
-	convos, err := ms.queryConvos(ctx, userID)
+	encoded, err := ms.queryConvos(ctx, userID)
 	if err != nil {
 		return nil, err
-	}
-	encoded, err := proto.Marshal(convos)
-	if err != nil {
-		return nil, fmt.Errorf("encoding conversations: %w", err)
 	}
 
 	if lease != "" {
@@ -107,8 +104,31 @@ func (ms *messageStore) encodedConvos(ctx context.Context, userID int32) ([]byte
 	return encoded, nil
 }
 
-// queryConvos retrieves user's conversations and messages in the database.
-func (ms *messageStore) queryConvos(ctx context.Context, userID int32) (*ipc.ContentConversationsResponse, error) {
+// Field numbers of ContentConversationsResponse and Conversation.
+const (
+	conversationsField protowire.Number = 1
+	messagesField      protowire.Number = 7
+)
+
+// Encoded messages are put together in chunks, which are larger for an inbox that
+// turns out to be large.
+const (
+	minChunkSize = 4 << 10
+	maxChunkSize = 256 << 10
+)
+
+// queriedConvo is a conversation of which the messages are already encoded.
+type queriedConvo struct {
+	*ipc.Conversation
+	// messages are parts of chunks, with any number of messages in each.
+	messages [][]byte
+	size     int
+}
+
+// queryConvos retrieves user's conversations and messages in the database, as a
+// ContentConversationsResponse in wire-format. Messages are encoded as they
+// come in, an inbox can have too many to decode all of them first.
+func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, error) {
 	batch := &pgx.Batch{}
 	// The first user of each conversation is who it's with, which is only the
 	// user themselves when nobody else is in it.
@@ -134,16 +154,17 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) (*ipc.Con
 	if err != nil {
 		return nil, fmt.Errorf("querying conversations: %w", err)
 	}
-	var convos []*ipc.Conversation
-	byConvid := make(map[string]*ipc.Conversation)
+	var convos []*queriedConvo
+	// By the id as PostgreSQL sends it, to not decode it again for every message.
+	byConvid := make(map[string]*queriedConvo)
 	for rows.Next() {
-		conv := &ipc.Conversation{}
+		conv := &queriedConvo{Conversation: &ipc.Conversation{}}
 		if err := rows.Scan(&conv.Convid, &conv.Id, &conv.Username, &conv.Displayname, &conv.Photo, &conv.Status); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scanning conversation: %w", err)
 		}
-		if byConvid[conv.Convid] == nil {
-			byConvid[conv.Convid] = conv
+		if convid := rows.RawValues()[0]; byConvid[string(convid)] == nil {
+			byConvid[string(convid)] = conv
 			convos = append(convos, conv)
 		}
 	}
@@ -156,21 +177,53 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) (*ipc.Con
 		return nil, fmt.Errorf("querying messages: %w", err)
 	}
 	defer rows.Close()
+	var (
+		chunk     []byte
+		last      *queriedConvo
+		msg       ipc.Message
+		content   pgtype.Text
+		createdAt time.Time
+	)
+	row := []any{nil, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read}
 	for rows.Next() {
-		msg := &ipc.Message{}
-		var createdAt time.Time
-		if err := rows.Scan(&msg.Convid, &msg.To, &msg.From, &msg.Content, &createdAt, &msg.FromSelf, &msg.Read); err != nil {
+		if err := rows.Scan(row...); err != nil {
 			return nil, fmt.Errorf("scanning message: %w", err)
 		}
-		conv := byConvid[msg.Convid]
+		conv := byConvid[string(rows.RawValues()[0])]
 		// A conversation can have been started in between the two queries. In the
 		// one with only the user, messages from others aren't notes to themselves.
 		if conv == nil || conv.Id == userID && !msg.FromSelf {
 			continue
 		}
 		msg.Convid = conv.Convid
+		msg.Content = nil
+		if content.Valid {
+			msg.Content = &content.String
+		}
 		msg.CreatedAt = createdAt.Format(time.RFC3339)
-		conv.Messages = append(conv.Messages, msg)
+
+		msgSize := proto.Size(&msg)
+		size := protowire.SizeTag(messagesField) + protowire.SizeBytes(msgSize)
+		if cap(chunk)-len(chunk) < size {
+			chunk = make([]byte, 0, max(size, minChunkSize, min(2*cap(chunk), maxChunkSize)))
+			last = nil
+		}
+		start := len(chunk)
+		chunk = protowire.AppendTag(chunk, messagesField, protowire.BytesType)
+		chunk = protowire.AppendVarint(chunk, uint64(msgSize))
+		if chunk, err = (proto.MarshalOptions{UseCachedSize: true}).MarshalAppend(chunk, &msg); err != nil {
+			return nil, fmt.Errorf("encoding message: %w", err)
+		}
+		if conv == last {
+			// It's right after the previous message.
+			part := &conv.messages[len(conv.messages)-1]
+			*part = (*part)[:len(*part)+size]
+		} else {
+			conv.messages = append(conv.messages, chunk[start:])
+		}
+		conv.size += size
+		last = conv
+
 		if !msg.Read && !msg.FromSelf && msg.To == userID {
 			conv.Unread++
 		}
@@ -180,8 +233,25 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) (*ipc.Con
 	}
 
 	// kpoppop sorts by the latest message, so there has to be one.
-	convos = slices.DeleteFunc(convos, func(conv *ipc.Conversation) bool { return len(conv.Messages) == 0 })
-	return &ipc.ContentConversationsResponse{Conversations: convos}, nil
+	convos = slices.DeleteFunc(convos, func(conv *queriedConvo) bool { return len(conv.messages) == 0 })
+	size := 0
+	for _, conv := range convos {
+		conv.size += proto.Size(conv.Conversation)
+		size += protowire.SizeTag(conversationsField) + protowire.SizeBytes(conv.size)
+	}
+	encoded := make([]byte, 0, size)
+	for _, conv := range convos {
+		encoded = protowire.AppendTag(encoded, conversationsField, protowire.BytesType)
+		encoded = protowire.AppendVarint(encoded, uint64(conv.size))
+		if encoded, err = (proto.MarshalOptions{UseCachedSize: true}).MarshalAppend(encoded, conv.Conversation); err != nil {
+			return nil, fmt.Errorf("encoding conversation: %w", err)
+		}
+		// Fields can be in any order, so these can come after the others.
+		for _, part := range conv.messages {
+			encoded = append(encoded, part...)
+		}
+	}
+	return encoded, nil
 }
 
 // Save upserts a Conversations between users and adds or updates connected messages to the db.

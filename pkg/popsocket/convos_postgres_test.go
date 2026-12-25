@@ -2,6 +2,7 @@ package popsocket
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -219,5 +220,58 @@ func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 	}
 	if len(c.send) != 0 {
 		t.Errorf("%d more responses, want 1", len(c.send))
+	}
+}
+
+// Messages are encoded in chunks, none of them can get lost or end up in another
+// conversation in between two chunks.
+func TestConvosPostgresLargeInbox(t *testing.T) {
+	pool, _, cache := newConvosPostgres(t)
+	sizes := []int{0, 1, 100, 127, 128, 5000, minChunkSize, maxChunkSize + 1}
+	contents := make([]*string, 1, 1+len(sizes)) // The first one is NULL.
+	for _, size := range sizes {
+		content := strings.Repeat("é", size/2) + strings.Repeat("a", size%2)
+		contents = append(contents, &content)
+	}
+	want := map[string][]*string{"other": nil, "self": nil}
+	if _, err := pool.Exec(t.Context(), `DELETE FROM "Message"`); err != nil {
+		t.Fatal(err)
+	}
+	batch := &pgx.Batch{}
+	for i := range 300 {
+		// One after the other, while they're read by conversation.
+		convid, from := "other", 2
+		if i%3 == 0 {
+			convid, from = "self", 1
+		}
+		content := contents[i%7]
+		if i%100 == 50 {
+			content = contents[7+i/100%2]
+		}
+		want[convid] = append(want[convid], content)
+		batch.Queue(`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
+			VALUES ($1, 1, $2, $3, '2026-01-01', $4, false)`, convid, from, content, convid == "self")
+	}
+	if err := pool.SendBatch(t.Context(), batch).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	convos, err := NewMessageStore(cache, pool).Convos(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(convos.Conversations) != len(want) {
+		t.Fatalf("got %d conversations, want %d", len(convos.Conversations), len(want))
+	}
+	for _, conv := range convos.Conversations {
+		want := want[conv.Convid]
+		if len(conv.Messages) != len(want) {
+			t.Fatalf("%s: got %d messages, want %d", conv.Convid, len(conv.Messages), len(want))
+		}
+		for i, msg := range conv.Messages {
+			if msg.Convid != conv.Convid || (msg.Content == nil) != (want[i] == nil) || msg.GetContent() != (&ipc.Message{Content: want[i]}).GetContent() {
+				t.Fatalf("%s: message %d of %q has %d bytes, or is different", conv.Convid, i, msg.Convid, len(msg.GetContent()))
+			}
+		}
 	}
 }
