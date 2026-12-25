@@ -1,6 +1,9 @@
 package popsocket
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func TestSessionStorePostgres(t *testing.T) {
 	pool, _ := newSavePostgres(t)
@@ -38,6 +41,14 @@ func TestSessionStorePostgres(t *testing.T) {
 				t.Errorf("IsValid() = %v, %v, want %v", got, err, tt.want)
 			}
 		})
+	}
+
+	invalid, err := store.invalidSessions(ctx, []sessionRef{
+		{"live", 1}, {"expired", 1}, {"missing", 1}, {"live", 3}, {"live", 0}, {"live", 2},
+	})
+	slices.Sort(invalid)
+	if want := []int{1, 2, 3, 4}; err != nil || !slices.Equal(invalid, want) {
+		t.Errorf("invalidSessions() = %v, %v, want %v", invalid, err, want)
 	}
 
 	if id, err := store.UserFromDiscordID(ctx, "discord-of-2"); err != nil || id != 2 {

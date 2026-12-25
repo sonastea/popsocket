@@ -102,6 +102,35 @@ func (ss *sessionStore) IsValid(ctx context.Context, sid string, userID int32) (
 	return !banned && time.Now().Before(expiresAt), nil
 }
 
+// invalidSessions is IsValid for many sessions, in a single query.
+func (ss *sessionStore) invalidSessions(ctx context.Context, refs []sessionRef) ([]int, error) {
+	sids, userIDs := make([]string, len(refs)), make([]int32, len(refs))
+	for i, ref := range refs {
+		sids[i], userIDs[i] = ref.sid, ref.userID
+	}
+
+	query := `SELECT c.ord
+		FROM unnest($1::text[], $2::int[]) WITH ORDINALITY AS c(sid, "userId", ord)
+		LEFT JOIN "Session" s ON s.sid = c.sid
+		LEFT JOIN "User" u ON u.id = c."userId"
+		WHERE s.sid IS NULL OR u.id IS NULL OR u.status = 'BANNED' OR s."expiresAt" <= $3`
+	rows, err := ss.db.Query(ctx, query, sids, userIDs, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var invalid []int
+	for rows.Next() {
+		var ord int64
+		if err := rows.Scan(&ord); err != nil {
+			return nil, err
+		}
+		invalid = append(invalid, int(ord)-1)
+	}
+	return invalid, rows.Err()
+}
+
 // UserFromDiscordID finds the client's user id to fulfill the client's id field.
 // Every client has a local account with kpopppop regardless of the user's login method.
 // Therefore, we use client.ID() because their userID should always be present.

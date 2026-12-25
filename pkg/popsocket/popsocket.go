@@ -2,7 +2,6 @@ package popsocket
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -201,6 +200,9 @@ func (p *PopSocket) Start(ctx context.Context) error {
 	p.done = connCtx.Done()
 
 	go p.manageConnections(connCtx)
+	if store, ok := p.sessionStore.(sessionSweeper); ok {
+		go p.sweepSessions(connCtx, store, sessionCheckPeriod)
+	}
 
 	serverErrors := make(chan error, 1)
 
@@ -347,6 +349,7 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 	client.Conn().SetReadLimit(MaxMessageSize)
 
 	ctx, cancel := context.WithCancelCause(context.Background())
+	client.cancel = cancel
 
 	select {
 	case p.register <- client:
@@ -356,9 +359,14 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	period := sessionCheckPeriod
+	if _, ok := p.sessionStore.(sessionSweeper); ok {
+		period = pingPeriod
+	}
+
 	go p.messageReceiver(ctx, client, cancel)
 	go p.messageSender(ctx, client)
-	go p.heartbeat(ctx, client, 3*time.Second, cancel)
+	go p.heartbeat(ctx, client, period, cancel)
 }
 
 // SetupRoutes registers the http routes for the PopSocket server.
@@ -371,40 +379,59 @@ func (p *PopSocket) SetupRoutes(mux *http.ServeMux) error {
 }
 
 // heartbeat sends periodic ping messages to the client to ensure the connection is still active.
+// It also checks the session, unless sweepSessions does so for all of them.
 func (p *PopSocket) heartbeat(ctx context.Context, client *Client, period time.Duration, cancel context.CancelCauseFunc) {
-	ticker := time.NewTimer(period)
-	defer ticker.Stop()
+	_, swept := p.sessionStore.(sessionSweeper)
+	timer := time.NewTimer(period)
+	defer timer.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			// Manually ping the client.
-			if err := client.conn.Ping(ctx); err != nil {
-				p.LogInfo(fmt.Sprintf("[%s] ping error: %+v \n", time.Now().Local(), err))
-				_ = client.conn.Close(websocket.StatusPolicyViolation, "Pong not received.")
+		case <-timer.C:
+			// Before the ping, so that not responding to it doesn't avoid the check.
+			if !swept && !p.checkSession(ctx, client) {
+				cancel(errSessionExpired)
 				return
 			}
 
-			valid, err := p.sessionStore.IsValid(ctx, client.SID, client.ID())
-			if err != nil {
-				// Try again on the next heartbeat, stopping here would leave
-				// the connection open without ever checking it again.
-				p.LogError("Error checking session", "error", err)
-				ticker.Reset(period)
+			pingCtx, stop := context.WithTimeout(ctx, pingTimeout)
+			err := client.conn.Ping(pingCtx)
+			stop()
+			// Pongs wait for the messages before them, so somebody can be busy
+			// instead of gone.
+			if err != nil && ctx.Err() == nil && client.isActive() {
+				timer.Reset(period)
 				continue
 			}
-			if !valid {
-				p.LogInfo("Session expired or user banned", "clientID", client.ID(), "connID", client.ConnID())
-				cancel(errors.New("session expired"))
+			if err != nil {
+				p.LogInfo("Ping error", "clientID", client.ID(), "connID", client.ConnID(), "error", err)
+				// Without a handshake, there is likely nobody to respond to it.
+				_ = client.conn.CloseNow()
 				return
 			}
 
 			// Structured args instead of fmt.Sprintf so nothing is formatted
 			// when the debug level is disabled.
 			p.LogDebug("Sent heartbeat", "userID", client.ID(), "connID", client.ConnID())
-			ticker.Reset(period)
+			timer.Reset(period)
 		}
 	}
+}
+
+// checkSession reports whether the client can stay connected.
+func (p *PopSocket) checkSession(ctx context.Context, client *Client) bool {
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	defer cancel()
+	valid, err := p.sessionStore.IsValid(ctx, client.SID, client.ID())
+	if err != nil {
+		// Try again on the next heartbeat.
+		p.LogError("Error checking session", "error", err)
+		return true
+	}
+	if !valid {
+		p.LogInfo("Session expired or user banned", "clientID", client.ID(), "connID", client.ConnID())
+	}
+	return valid
 }

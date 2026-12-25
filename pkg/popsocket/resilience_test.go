@@ -198,6 +198,51 @@ func TestMessagesArriveInOrderOncePerTab(t *testing.T) {
 	}
 }
 
+// sweptSessionStore checks every session at once, like the real one.
+type sweptSessionStore struct {
+	*MockSessionStore
+	invalid func(refs []sessionRef) ([]int, error)
+}
+
+func (s *sweptSessionStore) invalidSessions(_ context.Context, refs []sessionRef) ([]int, error) {
+	return s.invalid(refs)
+}
+
+func TestSweepDisconnectsOnlyInvalidSessions(t *testing.T) {
+	p, dial := startSocketServer(t, &stubMessageStore{})
+	banned, other := dial(1), dial(2)
+	for _, conn := range []*websocket.Conn{banned, other} { // Wait until they're registered
+		writeProto(t, conn, &ipc.EventMessage{Event: ipc.EventType_CONNECT})
+		readFrame(t, conn)
+	}
+	err := errors.New("database unavailable")
+	store := &sweptSessionStore{invalid: func(refs []sessionRef) ([]int, error) {
+		var invalid []int
+		for i, ref := range refs {
+			if ref.userID == 1 {
+				invalid = append(invalid, i)
+			}
+		}
+		return invalid, err
+	}}
+
+	p.sweepOnce(t.Context(), store)
+	for _, conn := range []*websocket.Conn{banned, other} { // Nobody is disconnected for an error
+		writeProto(t, conn, &ipc.EventMessage{Event: ipc.EventType_CONNECT})
+		readFrame(t, conn)
+	}
+
+	err = nil
+	p.sweepOnce(t.Context(), store) // Without the banned client reading, so also without a pong
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, _, err := banned.Read(ctx); err == nil || ctx.Err() != nil {
+		t.Errorf("banned client wasn't disconnected: %v", err)
+	}
+	writeProto(t, other, &ipc.EventMessage{Event: ipc.EventType_CONNECT})
+	readFrame(t, other)
+}
+
 func TestShutdownAsksClientsToReconnect(t *testing.T) {
 	p, dial := startSocketServer(t, &stubMessageStore{})
 	conn := dial(1)

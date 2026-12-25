@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -26,12 +27,24 @@ type client interface {
 type Client struct {
 	conn      *websocket.Conn
 	send      chan []byte
+	cancel    context.CancelCauseFunc
 	DiscordID *string `json:"discordId,omitempty"`
 	connID    string
 	SID       string `json:"sid"`
+	// lastActive is when something was last received or sent, in Unix nanoseconds.
+	lastActive atomic.Int64
 	// queued is the number of bytes waiting to be sent.
 	queued atomic.Int64
 	UserID int32 `json:"userId,omitempty"`
+}
+
+func (c *Client) setActive() {
+	c.lastActive.Store(time.Now().UnixNano())
+}
+
+// isActive reports whether something was received or sent recently.
+func (c *Client) isActive() bool {
+	return time.Since(time.Unix(0, c.lastActive.Load())) < pingTimeout
 }
 
 // reserve reports whether a message fits in the queue, and counts it if so.
@@ -122,8 +135,7 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 		_, message, err := client.Conn().Read(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				p.LogInfo("Context was canceled, exiting messageReceiver.")
-				_ = client.Conn().Close(websocket.StatusNormalClosure, context.Cause(ctx).Error())
+				p.LogInfo("Context was canceled, exiting messageReceiver.", "cause", context.Cause(ctx))
 				return
 			}
 
@@ -143,6 +155,7 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 			}
 		}
 
+		client.setActive()
 		p.handleMessages(ctx, client, message)
 	}
 }
@@ -157,6 +170,7 @@ func (p *PopSocket) messageSender(ctx context.Context, client *Client) {
 			if !ok {
 				return
 			}
+			client.setActive()
 			writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 			err := client.Conn().Write(writeCtx, websocket.MessageBinary, message)
 			// Cancel immediately instead of deferring: a defer inside this
