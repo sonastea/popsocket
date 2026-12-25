@@ -28,6 +28,7 @@ type Client struct {
 	conn      *websocket.Conn
 	send      chan []byte
 	cancel    context.CancelCauseFunc
+	release   func()
 	DiscordID *string `json:"discordId,omitempty"`
 	connID    string
 	SID       string `json:"sid"`
@@ -36,6 +37,8 @@ type Client struct {
 	// queued is the number of bytes waiting to be sent.
 	queued atomic.Int64
 	UserID int32 `json:"userId,omitempty"`
+	// throttled is whether it was slowed down before.
+	throttled bool
 }
 
 func (c *Client) setActive() {
@@ -127,6 +130,9 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 		select {
 		case p.unregister <- client:
 		case <-p.done:
+		}
+		if client.release != nil {
+			client.release()
 		}
 		_ = client.Conn().Close(websocket.StatusNormalClosure, "Client disconnected")
 	}()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"time"
 
 	"github.com/sonastea/popsocket/pkg/config"
 	"github.com/sonastea/popsocket/pkg/util"
@@ -19,12 +20,16 @@ const (
 
 type SessionMiddleware struct {
 	sessionStore SessionStore
+	// connects limits connections by session, a restart of the server makes all
+	// tabs connect again.
+	connects *rateLimiter[string]
 }
 
 // NewSessionMiddleware returns an instance of SessionMiddleware.
 func NewSessionMiddleware(store SessionStore) SessionMiddleware {
 	return SessionMiddleware{
-		store,
+		sessionStore: store,
+		connects:     newRateLimiter[string](1, 40),
 	}
 }
 
@@ -41,6 +46,13 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		sid, err := sm.extractSessionID(cookie)
 		if err != nil {
 			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
+			return
+		}
+
+		// Before any query. The session id is signed, so it can't be made up to
+		// avoid the limit or to use up the one of somebody else.
+		if !sm.connects.allow(sid, time.Now()) {
+			tooManyRequests(w)
 			return
 		}
 
@@ -66,6 +78,11 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 
 		next(w, r.WithContext(ctx))
 	}
+}
+
+func tooManyRequests(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 }
 
 // bindToContext adds the client's session data and sid

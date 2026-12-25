@@ -70,6 +70,7 @@ type PopSocket struct {
 	logger     *slog.Logger
 	broadcast  chan []byte
 	clients    map[int32]map[string]client
+	limits     *limits
 	register   chan *Client
 	unregister chan *Client
 	// done is closed when nothing manages the connections anymore.
@@ -106,6 +107,7 @@ func New(valkey valkey.Client, opts ...option) (*PopSocket, error) {
 	ps := &PopSocket{
 		broadcast:  make(chan []byte, MaxMessageSize),
 		clients:    make(map[int32]map[string]client),
+		limits:     newLimits(),
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
 
@@ -337,10 +339,18 @@ func (p *PopSocket) manageConnections(ctx context.Context) {
 
 // serveWs handles incoming websocket connection requests.
 func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
+	userID, _ := r.Context().Value(USER_ID_KEY).(int32)
+	release, ok := p.limits.connect(userID)
+	if !ok {
+		tooManyRequests(w)
+		return
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		OriginPatterns: AllowedOrigins,
 	})
 	if err != nil {
+		release()
 		p.LogError("[ServeWs] ", "error", err.Error())
 		return
 	}
@@ -351,10 +361,12 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancelCause(context.Background())
 	client.cancel = cancel
+	client.release = release
 
 	select {
 	case p.register <- client:
 	case <-p.done:
+		release()
 		cancel(nil)
 		_ = conn.CloseNow()
 		return

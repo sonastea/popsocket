@@ -41,6 +41,10 @@ type ParsedMessage struct {
 // handleMessages is the central hub that parses the received message
 // over-wire and delegates it to the logic depending on its type
 func (p *PopSocket) handleMessages(ctx context.Context, client client, recv []byte) {
+	if p.limits != nil && !p.throttle(ctx, p.limits.received, client) {
+		return
+	}
+
 	parsed, err := parseMessage(recv)
 	if err != nil {
 		// Without what it says, messages are private.
@@ -53,6 +57,9 @@ func (p *PopSocket) handleMessages(ctx context.Context, client client, recv []by
 		p.processEventMessage(ctx, client, parsed.EventMessage)
 		eventMessagePool.Put(parsed.EventMessage)
 	case RegularMessageType:
+		if p.limits != nil && !p.throttle(ctx, p.limits.messages, client) {
+			return
+		}
 		p.handleRegularMessage(ctx, client, parsed)
 	}
 }
@@ -160,6 +167,9 @@ func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *i
 	case ipc.EventType_CONNECT:
 		p.connect(client)
 	case ipc.EventType_CONVERSATIONS:
+		if p.limits != nil && !p.throttle(ctx, p.limits.convos, client) {
+			return
+		}
 		p.conversations(ctx, client)
 	case ipc.EventType_MARK_AS_READ:
 		req := m.GetReqRead()
