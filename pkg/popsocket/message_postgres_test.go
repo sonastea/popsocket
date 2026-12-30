@@ -120,7 +120,8 @@ func newSavePostgres(tb testing.TB) (*pgxpool.Pool, *saveQueryCounts) {
 	tb.Cleanup(pool.Close)
 	_, err = pool.Exec(ctx, `
 		CREATE TABLE "User" (
-			id integer PRIMARY KEY, username text NOT NULL, displayname text, photo text
+			id integer PRIMARY KEY, username text NOT NULL, displayname text, photo text,
+			"showSeen" boolean NOT NULL DEFAULT true
 		);
 		CREATE TABLE "Conversation" (
 			id serial PRIMARY KEY, convid text NOT NULL UNIQUE

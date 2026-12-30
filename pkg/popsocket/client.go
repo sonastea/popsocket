@@ -128,6 +128,25 @@ func (p *PopSocket) enqueue(client client, message []byte) {
 	}
 }
 
+// offer sends a message that somebody can do without. One that is behind doesn't
+// get it, and isn't disconnected for it.
+func (p *PopSocket) offer(client client, message []byte) {
+	if len(client.Send()) > cap(client.Send())/2 {
+		return
+	}
+	c, _ := client.(*Client)
+	if c != nil && !c.reserve(len(message)) {
+		return
+	}
+	select {
+	case client.Send() <- message:
+	default:
+		if c != nil {
+			c.queued.Add(-int64(len(message)))
+		}
+	}
+}
+
 // messageReceiver listens for incoming messages from the client
 // and processes them based on the message type.
 func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel context.CancelCauseFunc) {

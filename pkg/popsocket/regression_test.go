@@ -21,7 +21,6 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	mock_db "github.com/sonastea/popsocket/internal/mock/db"
 	"github.com/sonastea/popsocket/pkg/testutil"
@@ -40,8 +39,9 @@ func (s *funcStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, e
 	return s.save(ctx, msg)
 }
 
-func (s *funcStore) UpdateAsRead(ctx context.Context, _ *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, error) {
-	return s.read(ctx)
+func (s *funcStore) UpdateAsRead(ctx context.Context, _ *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error) {
+	result, err := s.read(ctx)
+	return result, 0, err
 }
 
 func (s *funcStore) encodedConvos(context.Context, int32) ([]byte, error) { return s.encode() }
@@ -726,8 +726,10 @@ func TestChangesClearTheCacheAfterwards(t *testing.T) {
 func TestUpdateAsReadReturnsError(t *testing.T) {
 	want := errors.New("database unavailable")
 	database := mock_db.New(t)
-	database.ExecFunc = func(context.Context, string, ...any) (pgconn.CommandTag, error) { return pgconn.CommandTag{}, want }
-	if _, err := NewMessageStore(nil, database).UpdateAsRead(t.Context(), &ipc.ContentMarkAsRead{}); !errors.Is(err, want) {
+	database.QueryRowFunc = func(context.Context, string, ...any) pgx.Row {
+		return mock_db.RowFunc(func(...any) error { return want })
+	}
+	if _, _, err := NewMessageStore(nil, database).UpdateAsRead(t.Context(), &ipc.ContentMarkAsRead{}); !errors.Is(err, want) {
 		t.Errorf("UpdateAsRead() = %v, want %v", err, want)
 	}
 }

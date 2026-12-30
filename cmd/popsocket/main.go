@@ -112,7 +112,7 @@ func loadLimitInbox() (bool, error) {
 func validateDatabaseSchema(ctx context.Context, database db.DB) error {
 	for _, query := range []string{
 		`SELECT s.sid, s.data, s."expiresAt" FROM "Session" s WHERE 1 = 0`,
-		`SELECT u.id, u.username, u.displayname, u.photo, u.status FROM "User" u WHERE 1 = 0`,
+		`SELECT u.id, u.username, u.displayname, u.photo, u.status, u."showSeen" FROM "User" u WHERE 1 = 0`,
 		`SELECT u."userId", u."discordId" FROM "DiscordUser" u WHERE 1 = 0`,
 		`SELECT c.id, c.convid FROM "Conversation" c WHERE 1 = 0`,
 		`SELECT cu."A", cu."B" FROM "_ConversationToUser" cu WHERE 1 = 0`,

@@ -39,6 +39,9 @@ const (
 	// saveTimeout is shorter than kpoppop waits for a message to be saved.
 	saveTimeout = 5 * time.Second
 
+	// typingTimeout is short, messages of the same client wait for it.
+	typingTimeout = time.Second
+
 	// shutdownTimeout is enough for a message that is being saved, and shorter
 	// than the 10s docker waits by default.
 	shutdownTimeout = 7 * time.Second

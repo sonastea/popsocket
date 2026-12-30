@@ -20,6 +20,8 @@ type limits struct {
 	messages *rateLimiter[int32]
 	// convos is lower than received, because they can be large.
 	convos *rateLimiter[int32]
+	// typing is for what is dropped instead of slowed down.
+	typing *rateLimiter[int32]
 
 	connections map[int32]int
 	mu          sync.Mutex
@@ -30,6 +32,7 @@ func newLimits() *limits {
 		received:    newRateLimiter[int32](20, 100),
 		messages:    newRateLimiter[int32](5, 30),
 		convos:      newRateLimiter[int32](2, 40),
+		typing:      newRateLimiter[int32](2, 10),
 		connections: make(map[int32]int),
 	}
 }

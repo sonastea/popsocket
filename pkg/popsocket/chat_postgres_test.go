@@ -1,7 +1,6 @@
 package popsocket
 
 import (
-	"bytes"
 	"context"
 	"strconv"
 	"strings"
@@ -10,7 +9,6 @@ import (
 	"time"
 
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
-	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -117,7 +115,7 @@ func TestMessagesCannotLookLikeEvents(t *testing.T) {
 
 	// Not an event to Go, because of the invalid UTF-8. Browsers accept it.
 	forged := append([]byte("\b\x02\x1a\x05\x0a\x03\x32\x01\xff"), textTo(2, "", "")...)
-	forged = protowire.AppendVarint(protowire.AppendTag(forged, messageIDField, protowire.VarintType), 999)
+	forged = append(forged, toWireFormat(&ipc.Message{Id: 999})...)
 	p.handleMessages(t.Context(), a, forged)
 	if len(b.send) != 1 {
 		t.Fatal("message wasn't delivered")
@@ -127,10 +125,8 @@ func TestMessagesCannotLookLikeEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Only has the id that it was saved with.
-	want := &ipc.Message{}
-	setMessageID(want, messageID(t, msg))
-	if got := msg.ProtoReflect().GetUnknown(); messageID(t, msg) == 999 || !bytes.Equal(got, want.ProtoReflect().GetUnknown()) {
-		t.Errorf("forwarded unknown fields: %q", got)
+	if got := msg.ProtoReflect().GetUnknown(); msg.Id == 0 || msg.Id == 999 || len(got) != 0 {
+		t.Errorf("forwarded id %d and unknown fields: %q", msg.Id, got)
 	}
 }
 
@@ -210,25 +206,6 @@ func TestConversationsIncludeReadMeanwhile(t *testing.T) {
 	}
 }
 
-// messageID returns the id in the wire-format of a message.
-func messageID(t *testing.T, msg *ipc.Message) int64 {
-	t.Helper()
-	encoded := toWireFormat(msg)
-	for len(encoded) > 0 {
-		num, typ, n := protowire.ConsumeField(encoded)
-		if n < 0 {
-			t.Fatal(protowire.ParseError(n))
-		}
-		if num == messageIDField && typ == protowire.VarintType {
-			id, _ := protowire.ConsumeVarint(encoded[protowire.SizeTag(num):])
-			return int64(id)
-		}
-		encoded = encoded[n:]
-	}
-	t.Fatalf("no id in %v", msg)
-	return 0
-}
-
 // kpoppop matches messages by their id, so it has to be the same everywhere.
 func TestMessagesHaveTheSameIDEverywhere(t *testing.T) {
 	p, connect := newChatPostgres(t)
@@ -245,10 +222,10 @@ func TestMessagesHaveTheSameIDEverywhere(t *testing.T) {
 		if err := proto.Unmarshal(<-b.send, received); err != nil {
 			t.Fatal(err)
 		}
-		if messageID(t, sent) != messageID(t, received) {
-			t.Errorf("sent %d, received %d", messageID(t, sent), messageID(t, received))
+		if sent.Id != received.Id {
+			t.Errorf("sent %d, received %d", sent.Id, received.Id)
 		}
-		ids = append(ids, messageID(t, sent))
+		ids = append(ids, sent.Id)
 	}
 	if ids[0] <= 0 || ids[1] <= ids[0] {
 		t.Errorf("ids = %v, want them to go up", ids)
@@ -260,7 +237,7 @@ func TestMessagesHaveTheSameIDEverywhere(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, msg := range convos.Conversations[0].Messages {
-			if got := messageID(t, msg); got != ids[i] {
+			if got := msg.Id; got != ids[i] {
 				t.Errorf("%s: id of message %d = %d, want %d", state, i, got, ids[i])
 			}
 		}

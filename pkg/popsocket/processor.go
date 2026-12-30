@@ -174,6 +174,10 @@ func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *i
 			return
 		}
 		p.read(ctx, client, req)
+	case ipc.EventType_TYPING:
+		if req := m.GetTyping(); req != nil {
+			p.typing(ctx, client, req)
+		}
 	default:
 		p.LogWarn("[UNHANDLED EventMessage]", "event", m.Event.String())
 	}
@@ -188,17 +192,18 @@ func (p *PopSocket) processRegularMessage(send []byte, m *ipc.Message) {
 		p.delivered(m.From).Add(1)
 	}
 
-	if recipients, ok := p.clients[m.To]; ok {
-		for _, client := range recipients {
-			p.enqueue(client, send)
-		}
-	}
-
+	// The sender first, so that they have it before they hear that it was seen.
 	if !m.FromSelf {
 		if sender, ok := p.clients[m.From]; ok {
 			for _, client := range sender {
 				p.enqueue(client, send)
 			}
+		}
+	}
+
+	if recipients, ok := p.clients[m.To]; ok {
+		for _, client := range recipients {
+			p.enqueue(client, send)
 		}
 	}
 }
@@ -383,7 +388,7 @@ func (p *PopSocket) clearConvosLater(userID int32) {
 func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkAsRead) {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
-	result, err := p.messageStore.UpdateAsRead(readCtx, m)
+	result, lastSeen, err := p.messageStore.UpdateAsRead(readCtx, m)
 	p.delConvosCache(ctx, m.To, m.From)
 	if err != nil {
 		p.LogWarn("Error marking messages as read", "clientID", client.ID(), "error", err)
@@ -405,5 +410,61 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 	p.delivered(client.ID()).Add(1)
 	for _, c := range p.clients[client.ID()] {
 		p.enqueue(c, encoded)
+	}
+
+	// Anyone can be in the request, but only who wrote these messages has any that
+	// were updated. Notes to yourself are never seen by somebody else.
+	if lastSeen == 0 || m.From == client.ID() {
+		return
+	}
+	seen := toWireFormat(&ipc.EventMessage{
+		Event: ipc.EventType_SEEN,
+		Content: &ipc.EventMessage_Seen{
+			Seen: &ipc.ContentSeen{Convid: m.Convid, By: client.ID(), LastId: lastSeen},
+		},
+	})
+	p.delivered(m.From).Add(1)
+	for _, c := range p.clients[m.From] {
+		p.enqueue(c, seen)
+	}
+}
+
+// typing tells the recipient that the client is typing, or stopped. It's only of
+// use right now, so anything that's in the way of that drops it: kpoppop sends it
+// again while somebody keeps typing, and hides it when it doesn't come again.
+func (p *PopSocket) typing(ctx context.Context, client client, req *ipc.ContentTyping) {
+	from := client.ID()
+	// Not throttled, that would hold up their messages.
+	if req.To == from || p.limits != nil && !p.limits.typing.allow(from, time.Now()) {
+		return
+	}
+	p.mu.RLock()
+	online := len(p.clients[req.To]) > 0
+	p.mu.RUnlock()
+	if !online {
+		return
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, typingTimeout)
+	defer cancel()
+	ok, err := p.messageStore.InConversation(queryCtx, req.Convid, from, req.To)
+	if err != nil {
+		p.LogWarn("Error checking who is typing", "clientID", from, "error", err)
+		return
+	}
+	if !ok {
+		return
+	}
+
+	encoded := toWireFormat(&ipc.EventMessage{
+		Event: ipc.EventType_TYPING,
+		Content: &ipc.EventMessage_Typing{
+			Typing: &ipc.ContentTyping{Convid: req.Convid, To: req.To, From: from, Typing: req.Typing},
+		},
+	})
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	for _, c := range p.clients[req.To] {
+		p.offer(c, encoded)
 	}
 }

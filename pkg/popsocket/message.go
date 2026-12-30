@@ -21,7 +21,11 @@ import (
 type MessageStore interface {
 	Convos(ctx context.Context, user_id int32) (*ipc.ContentConversationsResponse, error)
 	Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error)
-	UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, error)
+	// UpdateAsRead also returns the id of the latest message that wasn't read yet,
+	// or 0 when there is none that the sender can know about.
+	UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error)
+	// InConversation reports whether both users are in the conversation.
+	InConversation(ctx context.Context, convid string, userID, otherID int32) (bool, error)
 }
 
 type MessageService struct {
@@ -127,16 +131,6 @@ const (
 	messagesField      protowire.Number = 7
 )
 
-// messageIDField is the number of id in Message, which ipc.Message doesn't have
-// until kpoppop-grpc is updated. It's the same in wire-format.
-const messageIDField protowire.Number = 10
-
-// setMessageID sets the id of a message, and removes any other unknown field.
-func setMessageID(msg *ipc.Message, id int64) {
-	b := protowire.AppendTag(make([]byte, 0, 8), messageIDField, protowire.VarintType)
-	msg.ProtoReflect().SetUnknown(protowire.AppendVarint(b, uint64(id)))
-}
-
 // Encoded messages are put together in chunks, which are larger for an inbox that
 // turns out to be large.
 const (
@@ -150,6 +144,8 @@ type queriedConvo struct {
 	// messages are parts of chunks, with any number of messages in each.
 	messages [][]byte
 	size     int
+	// showSeen is whether both of them show when they've seen messages.
+	showSeen bool
 }
 
 // queryConvos retrieves user's conversations and messages in the database, as a
@@ -160,8 +156,9 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 	// The first user of each conversation is who it's with, which is only the
 	// user themselves when nobody else is in it.
 	batch.Queue(`
-		SELECT c.convid, u.id, u.username, u.displayname, u.photo, u.status
+		SELECT c.convid, u.id, u.username, u.displayname, u.photo, u.status, u."showSeen" AND self."showSeen"
 		FROM "_ConversationToUser" me
+		JOIN "User" self ON self.id = me."B"
 		JOIN "Conversation" c ON c.id = me."A"
 		JOIN "_ConversationToUser" other ON other."A" = c.id
 		JOIN "User" u ON u.id = other."B"
@@ -199,7 +196,7 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 	byConvid := make(map[string]*queriedConvo)
 	for rows.Next() {
 		conv := &queriedConvo{Conversation: &ipc.Conversation{}}
-		if err := rows.Scan(&conv.Convid, &conv.Id, &conv.Username, &conv.Displayname, &conv.Photo, &conv.Status); err != nil {
+		if err := rows.Scan(&conv.Convid, &conv.Id, &conv.Username, &conv.Displayname, &conv.Photo, &conv.Status, &conv.showSeen); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("scanning conversation: %w", err)
 		}
@@ -221,11 +218,10 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		chunk     []byte
 		last      *queriedConvo
 		msg       ipc.Message
-		id        int64
 		content   pgtype.Text
 		createdAt time.Time
 	)
-	row := []any{nil, &id, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read}
+	row := []any{nil, &msg.Id, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read}
 	for rows.Next() {
 		if err := rows.Scan(row...); err != nil {
 			return nil, fmt.Errorf("scanning message: %w", err)
@@ -236,7 +232,9 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		if conv == nil || conv.Id == userID && !msg.FromSelf {
 			continue
 		}
-		setMessageID(&msg, id)
+		if msg.From == userID && !conv.showSeen {
+			msg.Read = false
+		}
 		msg.Convid = conv.Convid
 		msg.Content = nil
 		if content.Valid {
@@ -341,9 +339,9 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 		ORDER BY member.id
 		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
 
-	var id int64
 	saved := false
-	batch.Queue(`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
+	batch.Queue(
+		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
 		SELECT c.convid, $2::int, $3::int, $4::text, $5::timestamptz, $6::boolean, $7::boolean
 		FROM "Conversation" c
 		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
@@ -352,7 +350,7 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 		RETURNING id`,
 		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
 	).QueryRow(func(row pgx.Row) error {
-		err := row.Scan(&id)
+		err := row.Scan(&msg.Id)
 		saved = err == nil
 		if db.IsNoRows(err) {
 			return nil
@@ -379,7 +377,6 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	if !saved {
 		return nil, ErrNotInConversation
 	}
-	setMessageID(msg, id)
 
 	if !msg.FromSelf {
 		msg.FromPhoto = photo
@@ -417,16 +414,23 @@ func (ms *messageStore) startConversation(ctx context.Context, msg *ipc.Message)
 }
 
 // UpdateAsRead updates the message's read status in the `ContentMarkAsRead` as read in the database.
-func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, error) {
+func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error) {
+	// It's updated either way, also when the rest doesn't use it.
 	query := `
-    UPDATE "Message"
-    SET read = true
-    WHERE "convId" = $1 AND "recipientId" = $2 AND "userId" = $3 AND read = false
+    WITH updated AS (
+      UPDATE "Message"
+      SET read = true
+      WHERE "convId" = $1 AND "recipientId" = $2 AND "userId" = $3 AND read = false
+      RETURNING id
+    )
+    SELECT coalesce(max(id), 0)
+    FROM updated
+    WHERE NOT EXISTS (SELECT FROM "User" WHERE id IN ($2, $3) AND NOT "showSeen")
   `
 
-	_, err := ms.db.Exec(ctx, query, msg.Convid, msg.To, msg.From)
-	if err != nil {
-		return &ipc.ContentMarkAsReadResponse{}, err
+	var lastSeen int64
+	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&lastSeen); err != nil {
+		return &ipc.ContentMarkAsReadResponse{}, 0, err
 	}
 
 	return &ipc.ContentMarkAsReadResponse{
@@ -434,7 +438,20 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
 		Unread: 0,
 		To:     msg.To,
 		Read:   true,
-	}, nil
+	}, lastSeen, nil
+}
+
+// InConversation reports whether both users are in the conversation.
+func (ms *messageStore) InConversation(ctx context.Context, convid string, userID, otherID int32) (bool, error) {
+	var found bool
+	err := ms.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT FROM "Conversation" c
+			JOIN "_ConversationToUser" a ON a."A" = c.id AND a."B" = $2
+			JOIN "_ConversationToUser" b ON b."A" = c.id AND b."B" = $3
+			WHERE c.convid = $1
+		)`, convid, userID, otherID).Scan(&found)
+	return found, err
 }
 
 // convosInCache retrieves encoded convos in the cache. On a miss it returns nil
@@ -443,7 +460,8 @@ func (ms *messageStore) convosInCache(ctx context.Context, userID int32) (cached
 	ctx, cancel := context.WithTimeout(ctx, cacheTimeout)
 	defer cancel()
 
-	results := ms.cache.DoMulti(ctx,
+	results := ms.cache.DoMulti(
+		ctx,
 		ms.cache.B().Get().Key(convosKey(userID)).Build(),
 		// Earlier versions cached convos without it.
 		ms.cache.B().Expire().Key(convosKey(userID)).Seconds(int64(convosTTL.Seconds())).Nx().Build(),
@@ -489,7 +507,8 @@ func validConvos(encoded []byte) bool {
 func (ms *messageStore) convosToCache(ctx context.Context, encoded []byte, userID int32, lease string) {
 	ctx, cancel := context.WithTimeout(ctx, cacheTimeout)
 	defer cancel()
-	err := cacheConvosScript.Exec(ctx, ms.cache,
+	err := cacheConvosScript.Exec(
+		ctx, ms.cache,
 		[]string{convosKey(userID), convosLeaseKey(userID)},
 		[]string{lease, valkey.BinaryString(encoded), strconv.Itoa(int(convosTTL.Seconds()))},
 	).Error()
