@@ -16,9 +16,12 @@ their inbox loads again.
 
     docker compose -f docker-compose.yml -f docker-compose.multi.yml up -d --build
 
-Then send everything to `popsocket-lb:8081` instead of `popsocket:8081`. On the server
-that is the setting of cloudflared, and `popsocket-lb` has to be on the `edge` network of
-`docker-compose.prod.yml`.
+Then send everything to `popsocket-lb:8081` instead of `popsocket:8081`.
+
+On the kpoppop server, use `docker-compose.multi.prod.yml` instead of
+`docker-compose.prod.yml`, and change the address in the settings of cloudflared:
+
+    docker compose -f docker-compose.yml -f docker-compose.multi.yml -f docker-compose.multi.prod.yml up -d --build
 
 Any other load balancer works too. It has to forward websockets with their `Origin` and
 `Cookie`, keep quiet connections open for more than a minute, and check `/healthz`. It
@@ -56,13 +59,18 @@ anymore. It knows that from the transactions in `pg_locks`: once every transacti
 was saving something when an id was given out is done, all messages up to that id can be
 seen. Starting waits for the same thing, before anyone can connect.
 
+That needs ids from a sequence without a cache, which is what Prisma creates. A
+transaction that writes to `Message` and stays open makes each instance remember more
+ids, and is logged as `a message is being saved for too long` after a minute.
+
 ### Order
 
 Inboxes are sorted by `createdAt`, which is from the clock of PostgreSQL. kpoppop adds
 what comes in at the end, so when a message belongs before one that was already delivered,
 both users get their inbox again. The same happens when a message and that it was read
 overtake each other. It can be in the wrong place for a moment until then, mostly while
-Valkey is down. Sorting in kpoppop would solve that.
+Valkey is down. Rarely, a tab that was opened while the earlier message was being saved
+keeps it there until its inbox loads again. Sorting in kpoppop would solve both.
 
 ## When something is down
 
@@ -72,9 +80,15 @@ Valkey is down. Sorting in kpoppop would solve that.
 | Valkey, for one instance | The same, for what goes to and from that instance |
 | An instance | Its users connect to another one and get their inbox. What they were sending right then is shown as failed, if it wasn't saved |
 | PostgreSQL | Nothing can be sent or loaded, like with one instance |
+| PostgreSQL, for one instance | Nobody new is sent to it. Who is already connected can't send, and gets what they missed when it's back |
 
 Valkey isn't part of `/healthz`, everything works without it. The logs have
-`publishing to other instances failed`, and `recovered` with how long it took.
+`publishing to other instances failed`, and `recovered` with how long it took. Every
+line has the instance in `service.instance.id`.
+
+An instance that missed 500 messages or more, because it couldn't reach PostgreSQL, sends
+inboxes instead of each message. That's the same as connecting again: kpoppop gets older
+ones when somebody scrolls up.
 
 What is still wrong until the inbox loads again: when an instance marks something as read,
 can't reach Valkey, and stops before it can, others don't hear that it was read.
