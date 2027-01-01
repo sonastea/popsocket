@@ -84,6 +84,13 @@ func Run(ctx context.Context, valkey valkey.Client, opts ...runOption) error {
 		return fmt.Errorf("failed to create PopSocket: %w", err)
 	}
 
+	mux.Handle("GET /healthz", &health{ping: database.Ping})
+	if pool, ok := database.(db.PoolReporter); ok {
+		reportCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		go reportPool(reportCtx, popsocket.Logger(), pool)
+	}
+
 	err = ps.SetupRoutes(mux)
 	if err != nil {
 		return fmt.Errorf("failed to setup PopSocket routes: %w", err)

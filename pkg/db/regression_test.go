@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -60,5 +61,38 @@ func TestPostgresUsesTimeouts(t *testing.T) {
 	}
 	if statement != "15s" || lock != "4s" {
 		t.Errorf("statement_timeout = %s, lock_timeout = %s, want 15s and 4s", statement, lock)
+	}
+}
+
+func TestPoolStatsCountWaiting(t *testing.T) {
+	url := os.Getenv("POPSOCKET_TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set POPSOCKET_TEST_DATABASE_URL to run PostgreSQL tests and benchmarks")
+	}
+	database, err := NewPostgres(t.Context(), url+"&pool_max_conns=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	tx, err := database.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := database.(PoolReporter).PoolStats()
+	if before.InUse != 1 || before.Max != 1 {
+		t.Errorf("%+v, want the only connection to be in use", before)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	if err := database.Ping(ctx); err == nil {
+		t.Error("got a connection while there is none")
+	}
+	time.AfterFunc(50*time.Millisecond, func() { _ = tx.Rollback(context.Background()) })
+	if err := database.Ping(t.Context()); err != nil {
+		t.Error(err)
+	}
+	after := database.(PoolReporter).PoolStats()
+	if after.GaveUp-before.GaveUp != 1 || after.Waits-before.Waits != 1 || after.WaitTime-before.WaitTime < 20*time.Millisecond {
+		t.Errorf("%+v, want one that waited and one that gave up since %+v", after, before)
 	}
 }

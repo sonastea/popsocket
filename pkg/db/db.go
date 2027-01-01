@@ -38,6 +38,23 @@ type DB interface {
 	Close()
 }
 
+// PoolStats is how busy the connections of a pool are, since it was created.
+type PoolStats struct {
+	// WaitTime is how long was waited for a connection, including to open one.
+	WaitTime time.Duration
+	// Waits is how often that was.
+	Waits int64
+	// GaveUp is how often there was none in time.
+	GaveUp int64
+	InUse  int32
+	Max    int32
+}
+
+// PoolReporter is a DB with a pool of connections, which NewPostgres returns.
+type PoolReporter interface {
+	PoolStats() PoolStats
+}
+
 // IsNoRows reports whether err is a pgx or database/sql no-rows error.
 func IsNoRows(err error) bool {
 	return errors.Is(err, pgx.ErrNoRows) || errors.Is(err, sql.ErrNoRows)

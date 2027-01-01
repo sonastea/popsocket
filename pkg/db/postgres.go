@@ -8,6 +8,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+var _ PoolReporter = (*postgres)(nil)
+
 type postgres struct {
 	pool *pgxpool.Pool
 }
@@ -51,4 +53,16 @@ func (pg *postgres) Ping(ctx context.Context) error {
 // Close wraps the pgxpool.Pool's Close method.
 func (pg *postgres) Close() {
 	pg.pool.Close()
+}
+
+// PoolStats implements PoolReporter.
+func (pg *postgres) PoolStats() PoolStats {
+	stat := pg.pool.Stat()
+	return PoolStats{
+		WaitTime: stat.EmptyAcquireWaitTime(),
+		Waits:    stat.EmptyAcquireCount(),
+		GaveUp:   stat.CanceledAcquireCount(),
+		InUse:    stat.AcquiredConns(),
+		Max:      stat.MaxConns(),
+	}
 }
