@@ -409,30 +409,6 @@ func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int
 	}
 }
 
-// clearConvosLater tries again until it works, or what was cached has expired.
-func (p *PopSocket) clearConvosLater(userID int32) {
-	if _, waiting := p.uncleared.LoadOrStore(userID, struct{}{}); waiting {
-		return
-	}
-	go func() {
-		for deadline := time.Now().Add(convosTTL); time.Now().Before(deadline); {
-			time.Sleep(time.Second)
-			// Before removing them, another message after this needs its own attempt.
-			p.uncleared.Delete(userID)
-			ctx, cancel := context.WithTimeout(context.Background(), cacheTimeout)
-			err := p.Valkey.Do(ctx, p.Valkey.B().Del().Key(convosKey(userID), convosLeaseKey(userID)).Build()).Error()
-			cancel()
-			if err == nil || errors.Is(err, valkey.ErrClosing) {
-				return
-			}
-			if _, waiting := p.uncleared.LoadOrStore(userID, struct{}{}); waiting {
-				return
-			}
-		}
-		p.uncleared.Delete(userID)
-	}()
-}
-
 // read handles the logic of marking a message as read by calling to
 // messageStore.UpdateAsRead and invalidating the cache of stale convos.
 func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkAsRead) {
