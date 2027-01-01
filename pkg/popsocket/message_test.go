@@ -23,7 +23,7 @@ func TestMessageStoreSaveError(t *testing.T) {
 	database.SendBatchFunc = func(context.Context, *pgx.Batch) pgx.BatchResults {
 		return failedBatch{err: wantErr}
 	}
-	saved, err := NewMessageStore(nil, database).Save(t.Context(), saveTestMessage("conversation"))
+	saved, err := NewMessageStore(nil, database).Save(t.Context(), saveTestMessage(testConvid("conversation")))
 	if saved != nil || !errors.Is(err, wantErr) {
 		t.Fatalf("Save = %v, %v; want nil, %v", saved, err, wantErr)
 	}

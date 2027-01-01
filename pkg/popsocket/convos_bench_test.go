@@ -6,20 +6,12 @@ import (
 )
 
 // BenchmarkConvosPostgres is getting an inbox that isn't cached, which is what
-// happens after every message to or from the user. Types and indexes are those
-// of kpoppop.
+// happens after every message to or from the user.
 func BenchmarkConvosPostgres(b *testing.B) {
 	for _, size := range []struct{ convos, messages int }{{10, 10}, {20, 50}, {50, 200}} {
 		b.Run(fmt.Sprintf("convos=%d/messages=%d", size.convos, size.convos*size.messages), func(b *testing.B) {
 			pool, _ := newSavePostgres(b)
 			for _, query := range []string{
-				`ALTER TABLE "User" ADD status text NOT NULL DEFAULT 'ACTIVE'`,
-				`ALTER TABLE "Message" DROP CONSTRAINT "Message_convId_fkey"`,
-				`ALTER TABLE "Conversation" ALTER convid TYPE uuid USING convid::uuid`,
-				`ALTER TABLE "Message" ALTER "convId" TYPE uuid USING "convId"::uuid`,
-				`CREATE INDEX ON "_ConversationToUser" ("B")`,
-				`CREATE INDEX ON "Message" ("convId", "createdAt")`,
-				`CREATE INDEX ON "Message" ("recipientId", read)`,
 				`INSERT INTO "User" SELECT i, 'user' || i, 'User ' || i, 'photo.png' FROM generate_series(3, 200) i`,
 				fmt.Sprintf(`INSERT INTO "Conversation" (convid) SELECT gen_random_uuid() FROM generate_series(1, %d)`, size.convos),
 				`INSERT INTO "_ConversationToUser" SELECT id, unnest(ARRAY[1, id + 2]) FROM "Conversation"`,

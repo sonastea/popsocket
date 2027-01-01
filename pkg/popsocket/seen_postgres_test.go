@@ -175,7 +175,8 @@ func TestTypingReachesTheRecipient(t *testing.T) {
 	// Only those who are in a conversation can say it to each other.
 	p.handleMessages(t.Context(), stranger, typingEvent(conv.Convid, 2, 1, true))
 	p.handleMessages(t.Context(), writer, typingEvent(conv.Convid, 3, 1, true))
-	p.handleMessages(t.Context(), writer, typingEvent("unknown", 2, 1, true))
+	p.handleMessages(t.Context(), writer, typingEvent(testConvid("unknown"), 2, 1, true))
+	p.handleMessages(t.Context(), writer, typingEvent("not a uuid", 2, 1, true))
 	p.handleMessages(t.Context(), writer, typingEvent(conv.Convid, 1, 1, true))
 	p.handleMessages(t.Context(), writer, toWireFormat(&ipc.EventMessage{Event: ipc.EventType_TYPING}))
 	for _, c := range []*Client{writer, phone, stranger} {
@@ -212,7 +213,7 @@ func TestOnlyChangesClearTheCache(t *testing.T) {
 
 	markAsRead(t, p, stranger, conv.Convid, 1)
 	markAsRead(t, p, stranger, conv.Convid, 2)
-	markAsRead(t, p, stranger, "\x00", 1)
+	markAsRead(t, p, stranger, "not a uuid", 1)
 	expectCached("nothing to read", true)
 	p.handleMessages(t.Context(), stranger, textTo(1, conv.Convid, "hi"))
 	p.handleMessages(t.Context(), stranger, textTo(2, conv.Convid, "hi"))

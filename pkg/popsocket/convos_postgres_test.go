@@ -41,17 +41,16 @@ func newConvosPostgres(t *testing.T) (*pgxpool.Pool, *miniredis.Miniredis, valke
 	t.Helper()
 	pool, _ := newSavePostgres(t)
 	if _, err := pool.Exec(t.Context(), `
-		ALTER TABLE "User" ADD status text NOT NULL DEFAULT 'ACTIVE';
 		INSERT INTO "User" VALUES (3, 'third', NULL, NULL);
-		INSERT INTO "Conversation" (id, convid) VALUES (1, 'other'), (2, 'self'), (3, 'empty'), (4, 'strangers');
+		INSERT INTO "Conversation" (id, convid) VALUES (1, test_convid('other')), (2, test_convid('self')), (3, test_convid('empty')), (4, test_convid('strangers'));
 		INSERT INTO "_ConversationToUser" VALUES (1, 1), (1, 2), (2, 1), (3, 1), (3, 3), (4, 2), (4, 3);
 		INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read) VALUES
-			('other', 1, 2, 'third', '2026-01-03', false, false),
-			('other', 2, 1, 'first', '2026-01-01', false, false),
-			('other', 1, 2, 'second', '2026-01-02', false, true),
-			('other', 1, 2, 'fourth', '2026-01-03', false, false),
-			('self', 1, 1, 'note', '2026-01-01', true, false),
-			('strangers', 2, 3, 'private', '2026-01-01', false, false);
+			(test_convid('other'), 1, 2, 'third', '2026-01-03', false, false),
+			(test_convid('other'), 2, 1, 'first', '2026-01-01', false, false),
+			(test_convid('other'), 1, 2, 'second', '2026-01-02', false, true),
+			(test_convid('other'), 1, 2, 'fourth', '2026-01-03', false, false),
+			(test_convid('self'), 1, 1, 'note', '2026-01-01', true, false),
+			(test_convid('strangers'), 2, 3, 'private', '2026-01-01', false, false);
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +70,7 @@ func assertConvos(t *testing.T, convos *ipc.ContentConversationsResponse) {
 	}
 	for _, conv := range convos.Conversations {
 		want, id, username, unread := []string{"first", "second", "third", "fourth"}, int32(2), "recipient", int32(2)
-		if conv.Convid == "self" {
+		if conv.Convid == testConvid("self") {
 			want, id, username, unread = []string{"note"}, 1, "sender", 0
 		}
 		if conv.Id != id || conv.Username != username || conv.Unread != unread || conv.Status != "ACTIVE" {
@@ -199,7 +198,7 @@ func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 		if reads++; reads > 1 {
 			return
 		}
-		msg := saveTestMessage("other")
+		msg := saveTestMessage(testConvid("other"))
 		msg.From, msg.To = 2, 1
 		if _, err := store.Save(t.Context(), msg); err != nil {
 			t.Error(err)
@@ -215,7 +214,7 @@ func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, conv := range event.GetRespConvos().GetConversations() {
-		if conv.Convid == "other" && len(conv.Messages) != 5 {
+		if conv.Convid == testConvid("other") && len(conv.Messages) != 5 {
 			t.Errorf("got %d messages, want 5 including the new one", len(conv.Messages))
 		}
 	}
@@ -228,22 +227,22 @@ func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 // conversation in between two chunks.
 func TestConvosPostgresLargeInbox(t *testing.T) {
 	pool, _, cache := newConvosPostgres(t)
-	sizes := []int{0, 1, 100, 127, 128, 5000, minChunkSize, maxChunkSize + 1}
-	contents := make([]*string, 1, 1+len(sizes)) // The first one is NULL.
-	for _, size := range sizes {
-		content := strings.Repeat("é", size/2) + strings.Repeat("a", size%2)
-		contents = append(contents, &content)
+	sizes := []int{0, 1, 2, 100, 127, 128, 5000, minChunkSize, maxChunkSize + 1}
+	contents := make([]string, len(sizes))
+	for i, size := range sizes {
+		contents[i] = strings.Repeat("é", size/2) + strings.Repeat("a", size%2)
 	}
-	want := map[string][]*string{"other": nil, "self": nil}
+	other, self := testConvid("other"), testConvid("self")
+	want := map[string][]string{other: nil, self: nil}
 	if _, err := pool.Exec(t.Context(), `DELETE FROM "Message"`); err != nil {
 		t.Fatal(err)
 	}
 	batch := &pgx.Batch{}
 	for i := range 300 {
 		// One after the other, while they're read by conversation.
-		convid, from := "other", 2
+		convid, from := other, 2
 		if i%3 == 0 {
-			convid, from = "self", 1
+			convid, from = self, 1
 		}
 		content := contents[i%7]
 		if i%100 == 50 {
@@ -251,7 +250,7 @@ func TestConvosPostgresLargeInbox(t *testing.T) {
 		}
 		want[convid] = append(want[convid], content)
 		batch.Queue(`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-			VALUES ($1, 1, $2, $3, '2026-01-01', $4, false)`, convid, from, content, convid == "self")
+			VALUES ($1, 1, $2, $3, '2026-01-01', $4, false)`, convid, from, content, convid == self)
 	}
 	if err := pool.SendBatch(t.Context(), batch).Close(); err != nil {
 		t.Fatal(err)
@@ -270,7 +269,7 @@ func TestConvosPostgresLargeInbox(t *testing.T) {
 			t.Fatalf("%s: got %d messages, want %d", conv.Convid, len(conv.Messages), len(want))
 		}
 		for i, msg := range conv.Messages {
-			if msg.Convid != conv.Convid || (msg.Content == nil) != (want[i] == nil) || msg.GetContent() != (&ipc.Message{Content: want[i]}).GetContent() {
+			if msg.Convid != conv.Convid || msg.GetContent() != want[i] {
 				t.Fatalf("%s: message %d of %q has %d bytes, or is different", conv.Convid, i, msg.Convid, len(msg.GetContent()))
 			}
 		}
@@ -284,11 +283,11 @@ func TestConvosPostgresLimitedInbox(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `
 		DELETE FROM "Message";
 		INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-			SELECT 'other', 1, 2, i, '2026-01-01'::timestamptz + i / 40 * interval '1 hour', false, i >= 10 AND i < 118
+			SELECT test_convid('other'), 1, 2, i, '2026-01-01'::timestamptz + i / 40 * interval '1 hour', false, i >= 10 AND i < 118
 			FROM generate_series(0, 119) i;
 		INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read) VALUES
-			('other', 2, 1, 'mine', '2025-01-01', false, false),
-			('self', 1, 1, 'note', '2026-01-01', true, false);
+			(test_convid('other'), 2, 1, 'mine', '2025-01-01', false, false),
+			(test_convid('self'), 1, 1, 'note', '2026-01-01', true, false);
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -308,7 +307,7 @@ func TestConvosPostgresLimitedInbox(t *testing.T) {
 			t.Fatalf("limited %t: got %d conversations, want 2", tc.limited, len(convos.Conversations))
 		}
 		for _, conv := range convos.Conversations {
-			if conv.Convid == "self" {
+			if conv.Convid == testConvid("self") {
 				if len(conv.Messages) != 1 || conv.Unread != 0 {
 					t.Errorf("limited %t: %d notes, %d unread", tc.limited, len(conv.Messages), conv.Unread)
 				}

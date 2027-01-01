@@ -2,6 +2,7 @@ package popsocket
 
 import (
 	"context"
+	"crypto/md5"
 	"errors"
 	"fmt"
 	"os"
@@ -118,33 +119,47 @@ func newSavePostgres(tb testing.TB) (*pgxpool.Pool, *saveQueryCounts) {
 		tb.Fatal(err)
 	}
 	tb.Cleanup(pool.Close)
+	// The columns that are used, with the types, constraints and indexes they have in
+	// the migrations of kpoppop. Others hide errors that only happen there.
 	_, err = pool.Exec(ctx, `
+		CREATE TYPE "UserStatus" AS ENUM ('ACTIVE', 'BANNED', 'SUSPENDED');
 		CREATE TABLE "User" (
-			id integer PRIMARY KEY, username text NOT NULL, displayname text, photo text,
-			"showSeen" boolean NOT NULL DEFAULT true
+			id serial PRIMARY KEY, username text NOT NULL UNIQUE, displayname text, photo text,
+			"showSeen" boolean NOT NULL DEFAULT true, status "UserStatus" NOT NULL DEFAULT 'ACTIVE'
 		);
 		CREATE TABLE "Conversation" (
-			id serial PRIMARY KEY, convid text NOT NULL UNIQUE
+			id bigserial PRIMARY KEY, convid uuid NOT NULL UNIQUE DEFAULT gen_random_uuid()
 		);
 		CREATE TABLE "_ConversationToUser" (
-			"A" integer NOT NULL REFERENCES "Conversation"(id),
-			"B" integer NOT NULL REFERENCES "User"(id),
-			UNIQUE ("A", "B")
+			"A" bigint NOT NULL REFERENCES "Conversation"(id) ON DELETE CASCADE ON UPDATE CASCADE,
+			"B" integer NOT NULL REFERENCES "User"(id) ON DELETE CASCADE ON UPDATE CASCADE,
+			PRIMARY KEY ("A", "B")
 		);
+		CREATE INDEX ON "_ConversationToUser" ("B");
 		CREATE TABLE "Message" (
-			id serial PRIMARY KEY,
-			"convId" text NOT NULL REFERENCES "Conversation"(convid),
-			"recipientId" integer NOT NULL REFERENCES "User"(id),
-			"userId" integer NOT NULL REFERENCES "User"(id),
-			content text, "createdAt" timestamptz NOT NULL,
-			"fromSelf" boolean NOT NULL, read boolean NOT NULL
+			id bigserial PRIMARY KEY,
+			"createdAt" timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			content text NOT NULL,
+			"convId" uuid REFERENCES "Conversation"(convid) ON DELETE SET NULL ON UPDATE CASCADE,
+			"fromSelf" boolean NOT NULL DEFAULT false,
+			"userId" integer NOT NULL REFERENCES "User"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+			"recipientId" integer NOT NULL REFERENCES "User"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
+			read boolean NOT NULL DEFAULT false
 		);
+		CREATE INDEX ON "Message" ("recipientId", read);
+		CREATE INDEX ON "Message" ("convId", "createdAt");
+		CREATE FUNCTION test_convid(name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS 'SELECT md5(name)::uuid';
 		INSERT INTO "User" VALUES (1, 'sender', 'Sender', 'sender.png'), (2, 'recipient', NULL, NULL);
 	`)
 	if err != nil {
 		tb.Fatal(err)
 	}
 	return pool, counts
+}
+
+// testConvid is the id of a conversation with a name, like test_convid in SQL.
+func testConvid(name string) string {
+	return uuid.UUID(md5.Sum([]byte(name))).String()
 }
 
 func saveTestMessage(convid string) *ipc.Message {
@@ -180,7 +195,7 @@ func TestMessageStoreSavePostgres(t *testing.T) {
 		for _, self := range []bool{false, true} {
 			t.Run(fmt.Sprintf("existing=%t/self=%t", existing, self), func(t *testing.T) {
 				pool, counts := newSavePostgres(t)
-				msg := saveTestMessage("conversation")
+				msg := saveTestMessage(testConvid("conversation"))
 				if existing {
 					// Deliberately leave membership links missing to verify that
 					// conflict resolution inserts them using the existing ID.
@@ -234,7 +249,7 @@ func TestMessageStoreSavePostgresConcurrent(t *testing.T) {
 	for range writers {
 		wg.Go(func() {
 			<-start
-			_, err := store.Save(t.Context(), saveTestMessage("shared"))
+			_, err := store.Save(t.Context(), saveTestMessage(testConvid("shared")))
 			errors <- err
 		})
 	}
@@ -270,7 +285,7 @@ func testSaveUncommittedConflict(t *testing.T, creatorCommits bool) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background())
-	if _, err := tx.Exec(t.Context(), `INSERT INTO "Conversation" (id, convid) VALUES (42, 'shared')`); err != nil {
+	if _, err := tx.Exec(t.Context(), `INSERT INTO "Conversation" (id, convid) VALUES (42, test_convid('shared'))`); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -278,7 +293,7 @@ func testSaveUncommittedConflict(t *testing.T, creatorCommits bool) {
 	counts.reset()
 	result := make(chan error, 1)
 	go func() {
-		_, err := NewMessageStore(nil, pool).Save(ctx, saveTestMessage("shared"))
+		_, err := NewMessageStore(nil, pool).Save(ctx, saveTestMessage(testConvid("shared")))
 		result <- err
 	}()
 	// Observe PostgreSQL's lock wait before ending the competing transaction.
@@ -329,7 +344,7 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 	}{
 		{
 			name:  "conversation",
-			setup: `ALTER TABLE "Conversation" ADD CHECK (convid <> 'conversation')`,
+			setup: `ALTER TABLE "Conversation" ADD CHECK (convid <> test_convid('conversation'))`,
 			code:  "23514",
 		},
 		{name: "membership", code: "23503"},
@@ -365,7 +380,7 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pool, counts := newSavePostgres(t)
-			msg := saveTestMessage("conversation")
+			msg := saveTestMessage(testConvid("conversation"))
 			if tc.setup != "" {
 				if _, err := pool.Exec(t.Context(), tc.setup); err != nil {
 					t.Fatal(err)
@@ -397,7 +412,7 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 
 func TestMessageStoreSavePostgresSenderFallback(t *testing.T) {
 	pool, counts := newSavePostgres(t)
-	msg := saveTestMessage("conversation")
+	msg := saveTestMessage(testConvid("conversation"))
 	msg.From, msg.To = 2, 1
 	counts.reset()
 	saved, err := NewMessageStore(nil, pool).Save(t.Context(), msg)
@@ -420,7 +435,7 @@ func TestMessageStoreSavePostgresMissingSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	counts.reset()
-	saved, err := NewMessageStore(nil, pool).Save(t.Context(), saveTestMessage("conversation"))
+	saved, err := NewMessageStore(nil, pool).Save(t.Context(), saveTestMessage(testConvid("conversation")))
 	if err != nil || saved.FromUser != nil || saved.FromPhoto != nil {
 		t.Fatalf("Save = %v, %v; want it without a name", saved, err)
 	}
@@ -434,24 +449,24 @@ func TestMessageStoreSavePostgresOnlyInOwnConversations(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewMessageStore(nil, pool)
-	if _, err := store.Save(t.Context(), saveTestMessage("conversation")); err != nil {
+	if _, err := store.Save(t.Context(), saveTestMessage(testConvid("conversation"))); err != nil {
 		t.Fatal(err)
 	}
 	for _, to := range []int32{1, 2, 3} {
-		msg := saveTestMessage("conversation")
+		msg := saveTestMessage(testConvid("conversation"))
 		msg.From, msg.To, msg.FromSelf = 3, to, to == 3
 		if saved, err := store.Save(t.Context(), msg); saved != nil || !errors.Is(err, ErrNotInConversation) {
 			t.Errorf("Save to %d = %v, %v; want ErrNotInConversation", to, saved, err)
 		}
 	}
 	assertSaveRows(t, pool, 1, 2, 1)
-	invite := saveTestMessage("conversation") // Would show 3 what 1 and 2 said
+	invite := saveTestMessage(testConvid("conversation")) // Would show 3 what 1 and 2 said
 	invite.To = 3
 	if saved, err := store.Save(t.Context(), invite); saved != nil || !errors.Is(err, ErrNotInConversation) {
 		t.Errorf("Save to an outsider = %v, %v; want ErrNotInConversation", saved, err)
 	}
 	assertSaveRows(t, pool, 1, 2, 1)
-	reply := saveTestMessage("conversation")
+	reply := saveTestMessage(testConvid("conversation"))
 	reply.From, reply.To = 2, 1
 	if _, err := store.Save(t.Context(), reply); err != nil {
 		t.Fatal(err)
@@ -461,7 +476,7 @@ func TestMessageStoreSavePostgresOnlyInOwnConversations(t *testing.T) {
 
 func TestMessageStoreSavePostgresDoesNotDeadlock(t *testing.T) {
 	pool, _ := newSavePostgres(t)
-	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT 'c' || i FROM generate_series(0, 199) i`); err != nil {
+	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT test_convid('c' || i) FROM generate_series(0, 199) i`); err != nil {
 		t.Fatal(err)
 	}
 	store := NewMessageStore(nil, pool)
@@ -469,7 +484,7 @@ func TestMessageStoreSavePostgresDoesNotDeadlock(t *testing.T) {
 		var wg sync.WaitGroup
 		for _, from := range []int32{1, 2} {
 			wg.Go(func() {
-				msg := saveTestMessage(fmt.Sprintf("c%d", i))
+				msg := saveTestMessage(testConvid(fmt.Sprintf("c%d", i)))
 				msg.From, msg.To = from, 3-from
 				if _, err := store.Save(t.Context(), msg); err != nil {
 					t.Error(err)
@@ -512,7 +527,7 @@ func TestMessageStoreSavePostgresCompetingRecipients(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `INSERT INTO "User" VALUES (3, 'third', NULL, NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT 'c' || i FROM generate_series(1, $1::int) i`, conversations); err != nil {
+	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT test_convid('c' || i) FROM generate_series(1, $1::int) i`, conversations); err != nil {
 		t.Fatal(err)
 	}
 	store := NewMessageStore(nil, pool)
@@ -520,7 +535,7 @@ func TestMessageStoreSavePostgresCompetingRecipients(t *testing.T) {
 		errs := make(chan error, 2)
 		for _, to := range []int32{2, 3} {
 			go func() {
-				msg := saveTestMessage(fmt.Sprintf("c%d", i+1))
+				msg := saveTestMessage(testConvid(fmt.Sprintf("c%d", i+1)))
 				msg.To = to
 				_, err := store.Save(t.Context(), msg)
 				errs <- err

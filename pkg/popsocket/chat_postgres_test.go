@@ -88,7 +88,7 @@ func TestReadReachesOtherTabs(t *testing.T) {
 	phone, laptop := connect(2), connect(2)
 	p.handleMessages(t.Context(), phone, toWireFormat(&ipc.EventMessage{
 		Event:   ipc.EventType_MARK_AS_READ,
-		Content: &ipc.EventMessage_ReqRead{ReqRead: &ipc.ContentMarkAsRead{Convid: "x", To: 2, From: 1}},
+		Content: &ipc.EventMessage_ReqRead{ReqRead: &ipc.ContentMarkAsRead{Convid: testConvid("x"), To: 2, From: 1}},
 	}))
 	if len(phone.send) != 1 || len(laptop.send) != 1 {
 		t.Errorf("phone got %d, laptop %d, want 1 each", len(phone.send), len(laptop.send))
@@ -145,7 +145,7 @@ func TestFirstMessageWaitsForConversationBeingStarted(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := tx.Exec(t.Context(), `
-		INSERT INTO "Conversation" (id, convid) VALUES (42, 'theirs');
+		INSERT INTO "Conversation" (id, convid) VALUES (42, test_convid('theirs'));
 		INSERT INTO "_ConversationToUser" VALUES (42, 1), (42, 2)`); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestFirstMessageWaitsForConversationBeingStarted(t *testing.T) {
 	if err := tx.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err != nil || msg.Convid != "theirs" {
+	if err := <-done; err != nil || msg.Convid != testConvid("theirs") {
 		t.Errorf("Save used conversation %q, %v, want theirs", msg.Convid, err)
 	}
 }
@@ -173,18 +173,18 @@ func TestFirstMessageIsNotSentToAGroup(t *testing.T) {
 	pool, _, _ := newConvosPostgres(t)
 	if _, err := pool.Exec(t.Context(), `
 		TRUNCATE "Conversation" CASCADE;
-		INSERT INTO "Conversation" (id, convid) VALUES (42, 'group'), (43, 'notes');
+		INSERT INTO "Conversation" (id, convid) VALUES (42, test_convid('group')), (43, test_convid('notes'));
 		INSERT INTO "_ConversationToUser" VALUES (42, 1), (42, 2), (42, 3), (43, 1)`); err != nil {
 		t.Fatal(err)
 	}
 	store := NewMessageStore(nil, pool)
 	msg := saveTestMessage("")
-	if _, err := store.Save(t.Context(), msg); err != nil || msg.Convid == "group" || msg.Convid == "notes" {
+	if _, err := store.Save(t.Context(), msg); err != nil || msg.Convid == testConvid("group") || msg.Convid == testConvid("notes") {
 		t.Errorf("Save used conversation %q, %v, want one of the two of them", msg.Convid, err)
 	}
 	note := saveTestMessage("")
 	note.To, note.FromSelf = 1, true
-	if _, err := store.Save(t.Context(), note); err != nil || note.Convid != "notes" {
+	if _, err := store.Save(t.Context(), note); err != nil || note.Convid != testConvid("notes") {
 		t.Errorf("Save used conversation %q, %v for a note, want notes", note.Convid, err)
 	}
 }
@@ -196,7 +196,7 @@ func TestConversationsIncludeReadMeanwhile(t *testing.T) {
 	reads := 0
 	store := &busyStore{after: func(int) {
 		if reads++; reads == 1 {
-			p.read(t.Context(), other, &ipc.ContentMarkAsRead{Convid: "x", To: 1, From: 2})
+			p.read(t.Context(), other, &ipc.ContentMarkAsRead{Convid: testConvid("x"), To: 1, From: 2})
 		}
 	}}
 	p.MessageService = NewMessageService(store)

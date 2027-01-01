@@ -10,12 +10,15 @@ func TestSessionStorePostgres(t *testing.T) {
 	ctx := t.Context()
 	// The Discord row IDs belong to the other user on purpose.
 	_, err := pool.Exec(ctx, `
-		CREATE TYPE "UserStatus" AS ENUM ('ACTIVE', 'BANNED', 'SUSPENDED');
-		ALTER TABLE "User" ADD status "UserStatus" NOT NULL DEFAULT 'ACTIVE';
-		CREATE TABLE "Session" (sid text NOT NULL UNIQUE, data text NOT NULL, "expiresAt" timestamptz NOT NULL);
-		CREATE TABLE "DiscordUser" (id integer PRIMARY KEY, "discordId" text NOT NULL UNIQUE, "userId" integer UNIQUE);
+		CREATE TABLE "Session" (
+			id text PRIMARY KEY, sid text NOT NULL UNIQUE, data text NOT NULL, "expiresAt" timestamptz NOT NULL
+		);
+		CREATE TABLE "DiscordUser" (
+			id serial PRIMARY KEY, "discordId" text NOT NULL UNIQUE,
+			"userId" integer UNIQUE REFERENCES "User"(id) ON DELETE CASCADE ON UPDATE CASCADE
+		);
 		INSERT INTO "User" (id, username, status) VALUES (3, 'banned', 'BANNED');
-		INSERT INTO "Session" VALUES ('live', '{}', now() + interval '1 day'), ('expired', '{}', now() - interval '1 day');
+		INSERT INTO "Session" VALUES ('1', 'live', '{}', now() + interval '1 day'), ('2', 'expired', '{}', now() - interval '1 day');
 		INSERT INTO "DiscordUser" VALUES (1, 'discord-of-2', 2), (2, 'unregistered', NULL);
 	`)
 	if err != nil {

@@ -81,7 +81,7 @@ func benchmarkSave(b *testing.B, workload string, parallel bool, deliver func(*i
 	var warm sync.WaitGroup
 	for range 8 {
 		warm.Go(func() {
-			_, err := store.Save(b.Context(), saveTestMessage("existing"))
+			_, err := store.Save(b.Context(), saveTestMessage(testConvid("existing")))
 			if err != nil {
 				b.Error(err)
 			}
@@ -103,7 +103,7 @@ func benchmarkSave(b *testing.B, workload string, parallel bool, deliver func(*i
 		case "contended_creation":
 			convid = "shared-" + strconv.FormatInt(id/8, 10)
 		}
-		msg := saveTestMessage(convid)
+		msg := saveTestMessage(testConvid(convid))
 		start := time.Now()
 		saved, err := store.Save(b.Context(), msg)
 		if err != nil {
