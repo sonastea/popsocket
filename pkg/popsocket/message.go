@@ -337,24 +337,27 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 
 	// Everything is in one batch, for a single round trip. It isn't in an explicit
 	// transaction, but PostgreSQL still rolls back all of it when a statement fails.
-	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, 4)}
+	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, 5)}
 	// Waits for anyone else creating it. Statements after this one see theirs.
 	batch.Queue(`INSERT INTO "Conversation" (convid) VALUES ($1)
 		ON CONFLICT (convid) DO NOTHING`, msg.Convid)
 
+	// Only when nobody is in it yet, messages don't have to wait for each other after
+	// that. Whoever waits for it here sees who was added in the next statement.
+	batch.Queue(`SELECT FROM "Conversation" c
+		WHERE c.convid = $1
+			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id)
+		FOR NO KEY UPDATE`, msg.Convid)
+
 	// Only those who are in a conversation can send to it, and only to each other.
-	// Otherwise knowing its id would be enough to join it and read everything.
-	// It's in order, so that two users who add each other don't deadlock.
+	// Nobody is ever added to one that has somebody in it, they could read everything
+	// that was said before. That includes notes to yourself.
 	batch.Queue(`INSERT INTO "_ConversationToUser" ("A", "B")
 		SELECT c.id, member.id
 		FROM "Conversation" c
-		CROSS JOIN LATERAL (
-			SELECT ARRAY(SELECT cu."B" FROM "_ConversationToUser" cu WHERE cu."A" = c.id) AS ids
-		) AS existing
 		CROSS JOIN (VALUES ($2::int), ($3::int)) AS member(id)
 		WHERE c.convid = $1
-			AND (existing.ids <@ ARRAY[$2::int] OR existing.ids @> ARRAY[$2::int, $3::int])
-		ORDER BY member.id
+			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id)
 		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
 
 	saved := false

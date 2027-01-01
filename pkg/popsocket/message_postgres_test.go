@@ -479,3 +479,64 @@ func TestMessageStoreSavePostgresDoesNotDeadlock(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// Whoever is added to a conversation can read everything in it.
+func TestMessageStoreSavePostgresKeepsNotesPrivate(t *testing.T) {
+	pool, _ := newSavePostgres(t)
+	store := NewMessageStore(nil, pool)
+	note := saveTestMessage("")
+	note.To, note.FromSelf = 1, true
+	if _, err := store.Save(t.Context(), note); err != nil {
+		t.Fatal(err)
+	}
+	msg := saveTestMessage(note.Convid)
+	if saved, err := store.Save(t.Context(), msg); saved != nil || !errors.Is(err, ErrNotInConversation) {
+		t.Errorf("Save to somebody else = %v, %v; want ErrNotInConversation", saved, err)
+	}
+	assertSaveRows(t, pool, 1, 1, 1)
+	if _, err := store.Save(t.Context(), note); err != nil {
+		t.Errorf("another note: %v", err)
+	}
+	// Without an id it's a conversation of the two of them.
+	msg.Convid = ""
+	if _, err := store.Save(t.Context(), msg); err != nil || msg.Convid == note.Convid {
+		t.Errorf("Save used conversation %q, %v, want another one than the notes", msg.Convid, err)
+	}
+	assertSaveRows(t, pool, 2, 3, 3)
+}
+
+// Only one of them can be added, or they could read what the other one is sent.
+func TestMessageStoreSavePostgresCompetingRecipients(t *testing.T) {
+	pool, _ := newSavePostgres(t)
+	const conversations = 100
+	if _, err := pool.Exec(t.Context(), `INSERT INTO "User" VALUES (3, 'third', NULL, NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT 'c' || i FROM generate_series(1, $1::int) i`, conversations); err != nil {
+		t.Fatal(err)
+	}
+	store := NewMessageStore(nil, pool)
+	for i := range conversations {
+		errs := make(chan error, 2)
+		for _, to := range []int32{2, 3} {
+			go func() {
+				msg := saveTestMessage(fmt.Sprintf("c%d", i+1))
+				msg.To = to
+				_, err := store.Save(t.Context(), msg)
+				errs <- err
+			}()
+		}
+		rejected := 0
+		for range 2 {
+			if err := <-errs; errors.Is(err, ErrNotInConversation) {
+				rejected++
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if rejected != 1 {
+			t.Fatalf("%d were rejected, want 1", rejected)
+		}
+	}
+	assertSaveRows(t, pool, conversations, 2*conversations, conversations)
+}
