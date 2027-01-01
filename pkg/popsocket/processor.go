@@ -81,6 +81,12 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 		return
 	}
 
+	// Having none isn't the same as it being empty, and can't be saved.
+	if parsed.Message.Content == nil {
+		p.logRejected(ctx, client, errInvalidValue)
+		return
+	}
+
 	to, from := p.savingFor(parsed.Message.To), p.savingFor(client.ID())
 	to.Add(1)
 	from.Add(1)

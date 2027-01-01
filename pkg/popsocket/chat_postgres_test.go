@@ -2,6 +2,7 @@ package popsocket
 
 import (
 	"context"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -241,5 +242,27 @@ func TestMessagesHaveTheSameIDEverywhere(t *testing.T) {
 				t.Errorf("%s: id of message %d = %d, want %d", state, i, got, ids[i])
 			}
 		}
+	}
+}
+
+// Nothing is saved, so it's rejected like any other message that can't be.
+func TestMessageWithoutContentIsRejected(t *testing.T) {
+	p, connect := newChatPostgres(t)
+	logger, buf := newJSONLogger(slog.LevelInfo)
+	p.logger = logger
+	a, b := connect(1), connect(2)
+	if err := p.Valkey.Do(t.Context(), p.Valkey.B().Set().Key(convosKey(2)).Value("").Build()).Error(); err != nil {
+		t.Fatal(err)
+	}
+	p.handleMessages(t.Context(), a, toWireFormat(&ipc.Message{To: 2}))
+	if len(a.send) != 0 || len(b.send) != 0 {
+		t.Error("it was delivered")
+	}
+	events := buf.named(t, "message rejected")
+	if len(events) != 1 || events[0]["error.type"] != errInvalidValue || len(buf.events(t)) != 1 {
+		t.Errorf("logged %s, want only that it's invalid", buf)
+	}
+	if n, err := p.Valkey.Do(t.Context(), p.Valkey.B().Exists().Key(convosKey(2)).Build()).AsInt64(); err != nil || n != 1 {
+		t.Errorf("the cache of the recipient was cleared: %v", err)
 	}
 }
