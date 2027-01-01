@@ -120,13 +120,23 @@ func (p *PopSocket) connectedUsers() []int32 {
 func (p *PopSocket) refreshInboxes(ctx context.Context) {
 	refreshes := &p.instances.refreshes
 	var failing outage
+	var failed []int32 // They stay connected, and get it after everyone else.
 	for {
 		userID, ok := refreshes.take(p.connectedUsers)
 		if !ok {
+			var retry <-chan time.Time
+			if len(failed) > 0 {
+				retry = time.After(instanceRetryPeriod)
+			} else {
+				failing.recovered(ctx, p.log(), "inbox refresh recovered")
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-refreshes.wake:
+			case <-retry:
+				refreshes.later.add(failed...)
+				failed = nil
 			}
 			continue
 		}
@@ -134,19 +144,14 @@ func (p *PopSocket) refreshInboxes(ctx context.Context) {
 			continue
 		}
 
-		pause := refreshPause
 		if err := p.refreshInbox(ctx, userID); err != nil {
-			// They stay connected, and get it later.
 			failing.failed(ctx, p.log(), "inbox refresh failed", err)
-			refreshes.later.add(userID)
-			pause = instanceRetryPeriod
-		} else {
-			failing.recovered(ctx, p.log(), "inbox refresh recovered")
+			failed = append(failed, userID)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(pause):
+		case <-time.After(refreshPause):
 		}
 	}
 }
@@ -157,6 +162,8 @@ func (p *PopSocket) refreshInbox(ctx context.Context, userID int32) error {
 	defer cancel()
 	p.log().LogAttrs(ctx, slog.LevelDebug, "inbox refreshed", userIDAttr(userID))
 	return p.sendConvos(ctx, userID, func(encoded []byte) {
+		// An older one that a tab asked for can't come after this one.
+		p.delivered(userID).Add(1)
 		for _, c := range p.clients[userID] {
 			p.enqueue(c, encoded)
 		}

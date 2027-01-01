@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
+	"github.com/sonastea/popsocket/pkg/db"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -24,6 +25,13 @@ const (
 	// startCatchUpTimeout is how long starting waits for messages that are being
 	// saved, which don't take longer than saveTimeout.
 	startCatchUpTimeout = 15 * time.Second
+
+	// stuckCatchUpTimeout is when to say that a transaction is open for too long. All
+	// ids since then are remembered, which makes looking for others slower.
+	stuckCatchUpTimeout = time.Minute
+
+	// receivedPeriod is how long an event about an earlier message can come after it.
+	receivedPeriod = 2 * maxEventAge
 )
 
 // recentMessageStore is a MessageStore that several instances can share.
@@ -48,6 +56,9 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 	}
 	var recent recentMessages
 	batch := &pgx.Batch{}
+	// Each statement sees what was committed before it, in this order. The default can
+	// be something else.
+	batch.Queue(`BEGIN ISOLATION LEVEL READ COMMITTED READ ONLY`)
 	// This lock is taken before a message gets its id, and kept until others can see
 	// the message. Reading doesn't take it, so a backup isn't in here.
 	batch.Queue(`
@@ -58,19 +69,18 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 			AND relation = '"Message"'::regclass
 			AND mode = 'RowExclusiveLock'`).
 		QueryRow(func(row pgx.Row) error { return row.Scan(&recent.writers) })
-	// Each statement sees what was committed before it.
+	// With a cache, connections give out ids that are lower than the last one.
 	batch.Queue(`
-		SELECT seq IS NOT NULL, coalesce(pg_sequence_last_value(seq::regclass), 0)
-		FROM pg_get_serial_sequence('"Message"', 'id') AS seq`).
+		SELECT coalesce(pg_sequence_last_value(seqrelid), 0)
+		FROM pg_sequence
+		WHERE seqrelid = pg_get_serial_sequence('"Message"', 'id')::regclass
+			AND seqcache = 1 AND seqincrement > 0 AND NOT seqcycle`).
 		QueryRow(func(row pgx.Row) error {
-			var found bool
-			if err := row.Scan(&found, &recent.lastID); err != nil {
-				return err
+			err := row.Scan(&recent.lastID)
+			if db.IsNoRows(err) {
+				return errors.New("the ids of messages have to be from a sequence without a cache")
 			}
-			if !found {
-				return errors.New("the ids of messages aren't from a sequence")
-			}
-			return nil
+			return err
 		})
 	batch.Queue(`
 		SELECT m.id, m."convId"::text, m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf",
@@ -95,6 +105,7 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 			}
 			return rows.Err()
 		})
+	batch.Queue(`COMMIT`)
 	if err := ms.db.SendBatch(ctx, batch).Close(); err != nil {
 		return recentMessages{}, err
 	}
@@ -113,7 +124,8 @@ type handledMessages struct {
 	latest map[string]messageOrder
 	// received and reads are the last message to somebody in a conversation, and the
 	// last one that they read. One can overtake the other, from different instances.
-	received, reads map[conversationOf]int64
+	received map[conversationOf]receivedMessage
+	reads    map[conversationOf]int64
 	// waiting are the transactions that can still have an id up to next. It's nil
 	// until it's known who those are.
 	waiting map[string]struct{}
@@ -125,6 +137,11 @@ type handledMessages struct {
 type conversationOf struct {
 	convid string
 	userID int32
+}
+
+type receivedMessage struct {
+	at time.Time
+	id int64
 }
 
 type messageOrder struct {
@@ -149,7 +166,7 @@ func (h *handledMessages) add(m *ipc.Message) (isNew, isWrong bool) {
 	}
 	h.ids[m.Id] = struct{}{}
 	to := conversationOf{m.Convid, m.To}
-	h.received[to] = max(h.received[to], m.Id)
+	h.received[to] = receivedMessage{time.Now(), max(h.received[to].id, m.Id)}
 	isWrong = m.Id <= h.reads[to]
 
 	order := messageOrder{m.CreatedAt, m.Id}
@@ -168,7 +185,7 @@ func (h *handledMessages) read(read readUpTo) (isWrong bool) {
 	if read.LastID > h.floor {
 		h.reads[by] = max(h.reads[by], read.LastID)
 	}
-	return h.received[by] > read.LastID
+	return h.received[by].id > read.LastID
 }
 
 // window returns what to look for in the database: what is after the floor, and
@@ -184,7 +201,7 @@ func (h *handledMessages) reset(lastID int64) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.ids, h.latest = make(map[int64]struct{}), make(map[string]messageOrder)
-	h.received, h.reads = make(map[conversationOf]int64), make(map[conversationOf]int64)
+	h.received, h.reads = make(map[conversationOf]receivedMessage), make(map[conversationOf]int64)
 	h.floor, h.next, h.waiting = lastID, lastID, nil
 }
 
@@ -209,7 +226,7 @@ func (h *handledMessages) advance(recent recentMessages) bool {
 	h.floor, h.next, h.waiting = max(h.floor, h.next), recent.lastID, nil
 	maps.DeleteFunc(h.ids, func(id int64, _ struct{}) bool { return id <= h.floor })
 	maps.DeleteFunc(h.latest, func(_ string, o messageOrder) bool { return o.id <= h.floor })
-	maps.DeleteFunc(h.received, func(_ conversationOf, id int64) bool { return id <= h.floor })
+	maps.DeleteFunc(h.received, func(_ conversationOf, m receivedMessage) bool { return time.Since(m.at) > receivedPeriod })
 	maps.DeleteFunc(h.reads, func(_ conversationOf, id int64) bool { return id <= h.floor })
 	return true
 }
@@ -231,6 +248,7 @@ func (p *PopSocket) startCatchUp(ctx context.Context, store recentMessageStore) 
 			return fmt.Errorf("failed to wait for messages that are being saved: %w", err)
 		}
 		if handled.advance(recent) {
+			p.instances.advancedAt = time.Now()
 			return nil
 		}
 		select {
@@ -276,14 +294,14 @@ func (p *PopSocket) catchUpOnce(ctx context.Context, store recentMessageStore) (
 	}
 	if recent.lastID < floor {
 		// The database is from a backup, and uses the same ids again.
-		in.handled.reset(recent.lastID)
-		in.refreshes.everyone()
-		return false, nil
+		defer in.refreshes.everyone()
+		return false, p.startCatchUp(ctx, store)
 	}
 
 	if len(recent.messages) == maxRecentMessages {
-		// It was without the database for a while. The inbox has all of them at once,
-		// where this many would disconnect those who can't keep up.
+		// It was without the database for a while. This many would disconnect those who
+		// can't keep up. They get their inbox instead, like when they connect again:
+		// kpoppop gets what is older than that when somebody scrolls up.
 		for _, m := range recent.messages {
 			if isNew, _ := in.handled.add(m); isNew {
 				in.refreshes.addFirst(m.To, m.From)
@@ -299,6 +317,11 @@ func (p *PopSocket) catchUpOnce(ctx context.Context, store recentMessageStore) (
 		}
 		p.deliverOnce(encoded, m)
 	}
-	in.handled.advance(recent)
+	if in.handled.advance(recent) {
+		in.advancedAt = time.Now()
+		in.stuck.recovered(ctx, p.log(), "messages are saved in time again")
+	} else if open := time.Since(in.advancedAt); open > stuckCatchUpTimeout {
+		in.stuck.failed(ctx, p.log(), "a message is being saved for too long", fmt.Errorf("transaction is open for %v", open.Round(time.Second)))
+	}
 	return false, nil
 }

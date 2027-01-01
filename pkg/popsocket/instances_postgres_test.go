@@ -521,3 +521,90 @@ func TestReadAndMessageOvertakeEachOther(t *testing.T) {
 		})
 	}
 }
+
+// The read event waited in Valkey, while the message was found in the database.
+func TestReadComesAfterMessagesWereForgotten(t *testing.T) {
+	ti := newTestInstances(t)
+	p := ti.prepare(t)
+	store := p.messageStore.(recentMessageStore)
+	first, second := saveTestMessage(""), saveTestMessage("")
+	for _, m := range []*ipc.Message{first, second} {
+		if _, err := p.messageStore.Save(t.Context(), m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		if _, err := p.catchUpOnce(t.Context(), store); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, known := p.instances.handled.window(); len(known) != 0 {
+		t.Fatalf("still knows %v", known)
+	}
+	p.deliverRead(nil, 2, readUpTo{Convid: first.Convid, LastID: first.Id, Reader: 2})
+	if got := p.instances.refreshes.first.takeAll(); len(got) != 1 || got[0] != 2 {
+		t.Errorf("refreshes %v, want the reader, who has an unread message", got)
+	}
+}
+
+// An inbox that a tab asked for can be from before one that it gets without asking.
+func TestRefreshIsNotFollowedByAnOlderInbox(t *testing.T) {
+	ti := newTestInstances(t)
+	p := ti.prepare(t)
+	store := &busyStore{}
+	p.MessageService = NewMessageService(store)
+	c := ti.connect(t, p, 1)
+	store.after = func(n int) {
+		if n == 1 { // While the tab waits for its own.
+			store.saved = append(store.saved, textMessage(1, "new"))
+			if err := p.refreshInbox(t.Context(), 1); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	p.conversations(t.Context(), c)
+	var last []string
+	for len(c.send) > 0 {
+		last = inboxOf(t, nextEvent(t, c, ipc.EventType_CONVERSATIONS))
+	}
+	if len(last) != 1 {
+		t.Errorf("the last inbox has %q, want the new message", last)
+	}
+}
+
+func TestCatchUpNeedsIdsInOrder(t *testing.T) {
+	ti := newTestInstances(t)
+	p := ti.prepare(t)
+	if _, err := ti.pool.Exec(t.Context(), `ALTER SEQUENCE "Message_id_seq" CACHE 32`); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.startCatchUp(t.Context(), p.messageStore.(recentMessageStore)); err == nil {
+		t.Error("started with ids that aren't in order")
+	}
+}
+
+// Stopping is quick, also when there is a lot left and Valkey doesn't respond.
+func TestLastEventsArePublished(t *testing.T) {
+	ti := newTestInstances(t)
+	b := ti.start(t)
+	a := ti.prepare(t)
+	c := ti.connect(t, b, 1)
+	for range 3 * maxPublishedEvents / 2 {
+		a.instances.publish(typingKind, []byte{8, 1}, 9)
+	}
+	a.instances.publishRead([]byte{8, byte(ipc.EventType_SEEN)}, 1, readUpTo{Convid: "c", LastID: 1, Reader: 2})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	a.publishEvents(ctx)
+	nextEvent(t, c, ipc.EventType_SEEN)
+
+	ti.valkey.SetError("LOADING")
+	for range maxQueuedEvents {
+		a.instances.publish(stateKind, nil, 1)
+	}
+	start := time.Now()
+	a.publishEvents(ctx)
+	if took := time.Since(start); took > 2*lastPublishTimeout {
+		t.Errorf("stopping took %v", took)
+	}
+}

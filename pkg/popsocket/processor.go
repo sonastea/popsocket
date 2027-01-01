@@ -70,6 +70,8 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	parsed.Message.From = client.ID()
 	parsed.Message.FromSelf = parsed.Message.To == parsed.Message.From
 	parsed.Message.Read = false
+	// Stores can have a better one, clocks of clients can be wrong.
+	parsed.Message.CreatedAt = time.Now().UTC().Format(createdAtFormat)
 
 	// Browsers try to decode what they get as an event first, so nobody can be
 	// able to send somebody else a message that looks like one. Unknown fields can
@@ -507,7 +509,8 @@ func (p *PopSocket) typing(ctx context.Context, client client, req *ipc.ContentT
 		return
 	}
 	// They can be connected to another instance, which doesn't have to check it again.
-	if p.instances == nil && !p.isConnected(req.To) {
+	onlyHere := p.instances == nil || p.instances.publishingFails.Load()
+	if onlyHere && !p.isConnected(req.To) {
 		return
 	}
 

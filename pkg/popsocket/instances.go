@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,9 @@ const (
 
 	// publishTimeout is how long to wait for Valkey. It can still publish them later.
 	publishTimeout = 500 * time.Millisecond
+
+	// lastPublishTimeout is for everything that is left when it stops.
+	lastPublishTimeout = time.Second
 
 	// instanceRetryPeriod is how long to wait before trying something again.
 	instanceRetryPeriod = time.Second
@@ -81,7 +85,12 @@ type instances struct {
 	unpublished userSet
 	refreshes   refreshes
 	id          string
-	handled     handledMessages
+	// advancedAt and stuck are only used by whoever catches up.
+	advancedAt time.Time
+	stuck      outage
+	handled    handledMessages
+	// publishingFails is whether the last attempt did.
+	publishingFails atomic.Bool
 	// delivering is held while a message is delivered, so that what handled says about
 	// the order is also how browsers get them.
 	delivering sync.Mutex
@@ -106,6 +115,7 @@ func newInstances(subscriber valkey.Client) *instances {
 		subscriber: subscriber,
 		queue:      make(chan instanceEvent, maxQueuedEvents),
 		refreshes:  refreshes{wake: make(chan struct{}, 1)},
+		stuck:      outage{minor: true},
 		id:         uuid.NewString(),
 	}
 }
@@ -162,34 +172,58 @@ func (p *PopSocket) publishEvents(ctx context.Context) {
 	defer retry.Stop()
 	for {
 		var events []instanceEvent
-		stopping := false
 		select {
 		case <-ctx.Done():
-			stopping = true // With what is left.
+			p.publishLastEvents(context.WithoutCancel(ctx))
+			return
 		case event := <-in.queue:
-			events = append(events, event)
+			events = in.nextEvents(event)
 		case <-retry.C:
+			events = in.nextEvents()
 		}
-		for len(events) < maxPublishedEvents && len(in.queue) > 0 {
-			events = append(events, <-in.queue)
+		if len(events) == 0 {
+			continue
 		}
-		if users := in.unpublished.takeAll(); len(users) > 0 {
-			events = append(events, instanceEvent{
-				Instance: in.id, Kind: refreshKind, Users: users, SentAt: time.Now().UnixMilli(),
-			})
+		err := p.publishBatch(context.WithoutCancel(ctx), events) // Also when it just stopped.
+		in.publishingFails.Store(err != nil)
+		if err == nil {
+			failing.recovered(ctx, p.log(), "publishing to other instances recovered")
+			continue
 		}
-		var err error
-		if len(events) > 0 {
-			if err = p.publishBatch(context.WithoutCancel(ctx), events); err != nil {
-				failing.failed(ctx, p.log(), "publishing to other instances failed", err)
-			} else {
-				failing.recovered(ctx, p.log(), "publishing to other instances recovered")
-			}
+		failing.failed(ctx, p.log(), "publishing to other instances failed", err)
+		// Only who missed something is kept until it works again.
+		select {
+		case <-ctx.Done():
+		case <-time.After(instanceRetryPeriod):
 		}
-		if stopping && (err != nil || len(in.queue) == 0) {
+		for len(in.queue) > 0 {
+			in.missed(<-in.queue)
+		}
+	}
+}
+
+// publishLastEvents doesn't take longer than lastPublishTimeout.
+func (p *PopSocket) publishLastEvents(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, lastPublishTimeout)
+	defer cancel()
+	for events := p.instances.nextEvents(); len(events) > 0; events = p.instances.nextEvents() {
+		if p.publishBatch(ctx, events) != nil {
 			return
 		}
 	}
+}
+
+// nextEvents adds what is waiting to events, without waiting for more.
+func (in *instances) nextEvents(events ...instanceEvent) []instanceEvent {
+	for len(events) < maxPublishedEvents && len(in.queue) > 0 {
+		events = append(events, <-in.queue)
+	}
+	if users := in.unpublished.takeAll(); len(users) > 0 {
+		events = append(events, instanceEvent{
+			Instance: in.id, Kind: refreshKind, Users: users, SentAt: time.Now().UnixMilli(),
+		})
+	}
+	return events
 }
 
 // publishBatch publishes events in order, and returns the first error.
@@ -221,11 +255,17 @@ func (p *PopSocket) publishBatch(ctx context.Context, events []instanceEvent) er
 func (p *PopSocket) receiveEvents(ctx context.Context) {
 	in := p.instances
 	failing := outage{minor: true}
+	var mu sync.Mutex // The hook is called by the connection.
 	subscribeCtx := valkey.WithOnSubscriptionHook(ctx, func(s valkey.PubSubSubscription) {
-		if s.Kind == "subscribe" {
-			// Nobody knows what was published in the meantime.
-			in.refreshes.everyone()
+		if s.Kind != "subscribe" {
+			return
 		}
+		// Nobody knows what was published in the meantime.
+		in.refreshes.everyone()
+		mu.Lock()
+		defer mu.Unlock()
+		failing.recovered(ctx, p.log(), "receiving from other instances recovered")
+		p.log().LogAttrs(ctx, slog.LevelInfo, "listening to other instances")
 	})
 	for {
 		err := in.subscriber.Receive(subscribeCtx, in.subscriber.B().Subscribe().Channel(instancesChannel).Build(), p.receiveEvent)
@@ -235,7 +275,9 @@ func (p *PopSocket) receiveEvents(ctx context.Context) {
 		if err == nil {
 			err = errors.New("unsubscribed")
 		}
+		mu.Lock()
 		failing.failed(ctx, p.log(), "receiving from other instances failed", err)
+		mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return
