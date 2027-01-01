@@ -1,12 +1,16 @@
 package popsocket
 
 import (
+	"context"
+	"log/slog"
 	"os"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
+	"github.com/jackc/pgx/v5"
+	mock_db "github.com/sonastea/popsocket/internal/mock/db"
 	"github.com/valkey-io/valkey-go"
 )
 
@@ -67,13 +71,69 @@ func TestNewValkeyClient(t *testing.T) {
 	}
 }
 
-// TestNewValkeyClient_ExpectFail test that NewValkeyClient returns
-// an error when it cannot connect to the specified Redis server.
+// These don't work later either, and would only be noticed as a missing cache.
 func TestNewValkeyClient_ExpectFail(t *testing.T) {
-	t.Setenv("REDIS_URL", "127.0.0.1:6380")
+	refuses := miniredis.RunT(t)
+	refuses.SetError("NOAUTH Authentication required.")
+	for name, addr := range map[string]string{
+		"url":             "redis://127.0.0.1:6379",
+		"no port":         "127.0.0.1",
+		"wrong port":      "127.0.0.1:99999",
+		"unknown port":    "127.0.0.1:unknown",
+		"refused":         refuses.Addr(),
+		"cluster is down": "127.0.0.1:1,127.0.0.1:2",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("REDIS_URL", addr)
+			if client, err := NewValkeyClient(valkey.ClientOption{DisableCache: true}); err == nil {
+				client.Close()
+				t.Error("expected an error")
+			}
+		})
+	}
+}
 
-	_, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
-	if err == nil {
-		t.Fatalf("New valkey client expected to fail: %v \n", err)
+// Conversations come from the database until the cache is there.
+func TestValkeyCanBeUnavailableAtFirst(t *testing.T) {
+	buf := captureLogger(t, slog.LevelWarn)
+	server := miniredis.RunT(t)
+	addr := server.Addr()
+	for name, tt := range map[string]struct{ stop, start func() }{
+		"down": {server.Close, func() {
+			if err := server.StartAddr(addr); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		"loading": {
+			func() { server.SetError("LOADING Valkey is loading the dataset in memory") },
+			func() { server.SetError("") },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tt.stop()
+			t.Setenv("REDIS_URL", addr)
+			cache, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cache.Close()
+			if !strings.Contains(buf.String(), "starting without the cache") {
+				t.Errorf("logged %s, want a warning", buf)
+			}
+			database := mock_db.New(t)
+			database.SendBatchFunc = func(context.Context, *pgx.Batch) pgx.BatchResults { return &fakeBatch{} }
+			store := NewMessageStore(cache, database)
+			if _, err := store.Convos(t.Context(), 1); err != nil {
+				t.Errorf("Convos() without a cache: %v", err)
+			}
+			tt.start()
+			if _, err := store.Convos(t.Context(), 1); err != nil {
+				t.Error(err)
+			}
+			if !server.Exists(convosKey(1)) {
+				t.Error("the cache isn't used once it's available")
+			}
+			server.FlushAll()
+		})
 	}
 }

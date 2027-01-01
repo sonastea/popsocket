@@ -182,5 +182,6 @@ func start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to create valkey client: %w", err)
 	}
+	defer valkey.Close()
 	return Run(ctx, valkey)
 }
