@@ -36,6 +36,8 @@ type MessageService struct {
 type messageStore struct {
 	cache valkey.Client
 	db    db.DB
+	// flights has the convos that are being queried.
+	flights convosFlights
 	// limitInbox is whether convos only have the latest inboxMessages each.
 	limitInbox bool
 }
@@ -108,8 +110,16 @@ func (ms *messageStore) Convos(ctx context.Context, user_id int32) (*ipc.Content
 	return result, nil
 }
 
-// encodedConvos is Convos in wire-format, which is also what is in the cache.
+// encodedConvos is Convos in wire-format, which is also what is in the cache. It's
+// shared with others that ask for them, and can't be changed.
 func (ms *messageStore) encodedConvos(ctx context.Context, userID int32) ([]byte, error) {
+	return ms.flights.do(ctx, userID, func(ctx context.Context) ([]byte, error) {
+		return ms.loadConvos(ctx, userID)
+	})
+}
+
+// loadConvos gets convos in the cache, or else in the database.
+func (ms *messageStore) loadConvos(ctx context.Context, userID int32) ([]byte, error) {
 	cached, lease := ms.convosInCache(ctx, userID)
 	if cached != nil {
 		return cached, nil
