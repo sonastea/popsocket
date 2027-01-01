@@ -3,6 +3,7 @@ networks:
     external: true
 
 services:
+  # Only one instance, see docs/instances.md
   popsocket:
     build:
       context: .
