@@ -1,0 +1,13 @@
+# Only for the kpoppop server, in addition to docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml config
+services:
+  popsocket:
+    networks:
+      - edge
+
+networks:
+  # cloudflared sends messages.kpoppop.com to popsocket:8081 on this network. Nginx
+  # Proxy Manager is gone, only the name of its network is left.
+  edge:
+    name: nginxproxymanager_default
+    external: true

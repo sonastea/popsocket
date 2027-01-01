@@ -21,4 +21,11 @@ services:
       # Only the latest 50 messages of each conversation. Turn it on once kpoppop
       # gets older ones when scrolling up
       - LIMIT_INBOX=${LIMIT_INBOX:-false}
+    logging:
+      driver: json-file
+      options:
+        # The OpenTelemetry Collector finds the logs by this tag
+        tag: popsocket
+        max-size: 10m
+        max-file: "3"
     restart: unless-stopped
