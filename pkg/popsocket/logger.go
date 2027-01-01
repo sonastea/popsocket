@@ -25,6 +25,7 @@ const serviceName = "popsocket"
 const (
 	serviceNameKey    = "service.name"
 	serviceVersionKey = "service.version"
+	instanceIDKey     = "service.instance.id"
 	serverAddressKey  = "server.address"
 	serverPortKey     = "server.port"
 	userIDKey         = "user.id"
@@ -203,6 +204,8 @@ func failureLevel(err error, level slog.Level) slog.Level {
 // failing are logged. It isn't safe for concurrent use.
 type outage struct {
 	since time.Time
+	// minor is for what everything works without.
+	minor bool
 }
 
 func (o *outage) failed(ctx context.Context, l *slog.Logger, msg string, err error) {
@@ -210,7 +213,11 @@ func (o *outage) failed(ctx context.Context, l *slog.Logger, msg string, err err
 		return
 	}
 	o.since = time.Now()
-	l.LogAttrs(ctx, slog.LevelError, msg, ErrorAttr(err))
+	level := slog.LevelError
+	if o.minor {
+		level = slog.LevelWarn
+	}
+	l.LogAttrs(ctx, level, msg, ErrorAttr(err))
 }
 
 func (o *outage) recovered(ctx context.Context, l *slog.Logger, msg string) {

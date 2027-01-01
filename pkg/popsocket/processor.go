@@ -70,7 +70,6 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	parsed.Message.From = client.ID()
 	parsed.Message.FromSelf = parsed.Message.To == parsed.Message.From
 	parsed.Message.Read = false
-	sanitizeCreatedAt(parsed.Message)
 
 	// Browsers try to decode what they get as an event first, so nobody can be
 	// able to send somebody else a message that looks like one. Unknown fields can
@@ -200,11 +199,6 @@ func hasEventField(recv []byte) bool {
 	return false
 }
 
-// sanitizeCreatedAt uses the time of the server, clocks of clients can be wrong.
-func sanitizeCreatedAt(message *ipc.Message) {
-	message.CreatedAt = time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00")
-}
-
 func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *ipc.EventMessage) {
 	switch m.Event {
 	case ipc.EventType_CONNECT:
@@ -229,7 +223,19 @@ func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *i
 	}
 }
 
+// processRegularMessage delivers a message that was saved, also to those who are
+// connected to another instance.
 func (p *PopSocket) processRegularMessage(send []byte, m *ipc.Message) {
+	if p.instances == nil {
+		p.deliver(send, m)
+		return
+	}
+	p.instances.publish(messageKind, send, m.To, m.From)
+	p.deliverOnce(send, m)
+}
+
+// deliver sends a message to everyone it's for that is connected here.
+func (p *PopSocket) deliver(send []byte, m *ipc.Message) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
@@ -289,31 +295,9 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	var err error
-	for attempt := 1; err == nil; attempt++ {
-		delivered := p.delivered(client.ID()).Load()
-		var encoded []byte
-		if encoded, err = p.encodedConvos(ctx, client.ID()); err != nil {
-			break
-		}
-
-		// These replace what the client has, including a message that arrived since
-		// they were read. One that is about to arrive would show twice. Get them
-		// again in both cases. Nothing is delivered while holding the lock.
-		p.mu.Lock()
-		current := p.delivered(client.ID()).Load() == delivered && p.savingFor(client.ID()).Load() == 0
-		if current {
-			p.enqueue(client, encoded)
-		}
-		p.mu.Unlock()
-		if current {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			err = fmt.Errorf("messages kept coming in: %w", ctx.Err())
-		case <-time.After(min(time.Duration(attempt)*5*time.Millisecond, maxConvosRetryDelay)):
-		}
+	err := p.sendConvos(ctx, client.ID(), func(encoded []byte) { p.enqueue(client, encoded) })
+	if err == nil {
+		return
 	}
 
 	p.clientLogger(client).LogAttrs(ctx, failureLevel(err, slog.LevelError), "conversations load failed", ErrorAttr(err))
@@ -322,6 +306,36 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 	// it reconnects.
 	if conn := client.Conn(); conn != nil {
 		go func() { _ = conn.Close(websocket.StatusTryAgainLater, "Unable to get conversations.") }()
+	}
+}
+
+// sendConvos calls send with the convos of the user, while holding the lock. It gets
+// them again until nothing changed in the meantime.
+func (p *PopSocket) sendConvos(ctx context.Context, userID int32, send func(encoded []byte)) error {
+	for attempt := 1; ; attempt++ {
+		delivered := p.delivered(userID).Load()
+		encoded, err := p.encodedConvos(ctx, userID)
+		if err != nil {
+			return err
+		}
+
+		// These replace what the client has, including a message that arrived since
+		// they were read. One that is about to arrive would show twice. Get them
+		// again in both cases. Nothing is delivered while holding the lock.
+		p.mu.Lock()
+		current := p.delivered(userID).Load() == delivered && p.savingFor(userID).Load() == 0
+		if current {
+			send(encoded)
+		}
+		p.mu.Unlock()
+		if current {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("messages kept coming in: %w", ctx.Err())
+		case <-time.After(min(time.Duration(attempt)*5*time.Millisecond, maxConvosRetryDelay)):
+		}
 	}
 }
 
@@ -394,6 +408,9 @@ func convosLeaseKey(userID int32) string {
 // users to avoid retrieving stale convos when processing regular messages. Also
 // removes the leases, for convos that are being read from before the change.
 func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int32) {
+	if p.instances != nil {
+		return // Nothing is cached.
+	}
 	// The change is there, even when the client that made it isn't anymore.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheTimeout)
 	defer cancel()
@@ -444,28 +461,39 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 
 	// All tabs show how many are unread. Conversations that were read before this
 	// have to be read again, like for a message.
-	encoded := p.toWireFormat(ctx, client, message)
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	p.delivered(client.ID()).Add(1)
-	for _, c := range p.clients[client.ID()] {
-		p.enqueue(c, encoded)
-	}
+	read := readUpTo{Reader: client.ID(), Convid: m.Convid, LastID: update.LastRead}
+	p.sendState(p.toWireFormat(ctx, client, message), client.ID(), read)
 
 	// Anyone can be in the request, but only who wrote these messages has any that
 	// were updated. Notes to yourself are never seen by somebody else.
 	if update.LastSeen == 0 || m.From == client.ID() {
 		return
 	}
-	seen := p.toWireFormat(ctx, client, &ipc.EventMessage{
+	p.sendState(p.toWireFormat(ctx, client, &ipc.EventMessage{
 		Event: ipc.EventType_SEEN,
 		Content: &ipc.EventMessage_Seen{
 			Seen: &ipc.ContentSeen{Convid: m.Convid, By: client.ID(), LastId: update.LastSeen},
 		},
-	})
-	p.delivered(m.From).Add(1)
-	for _, c := range p.clients[m.From] {
-		p.enqueue(c, seen)
+	}), m.From, read)
+}
+
+// sendState sends an event about messages that were read to all tabs of a user.
+func (p *PopSocket) sendState(encoded []byte, userID int32, read readUpTo) {
+	// Others don't have to know when nothing changed.
+	if p.instances == nil || read.LastID == 0 {
+		p.deliverState(encoded, userID)
+		return
+	}
+	p.instances.publishRead(encoded, userID, read)
+	p.deliverRead(encoded, userID, read)
+}
+
+func (p *PopSocket) deliverState(encoded []byte, userID int32) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	p.delivered(userID).Add(1)
+	for _, c := range p.clients[userID] {
+		p.enqueue(c, encoded)
 	}
 }
 
@@ -478,10 +506,8 @@ func (p *PopSocket) typing(ctx context.Context, client client, req *ipc.ContentT
 	if req.To == from || p.limits != nil && !p.limits.typing.allow(from, time.Now()) {
 		return
 	}
-	p.mu.RLock()
-	online := len(p.clients[req.To]) > 0
-	p.mu.RUnlock()
-	if !online {
+	// They can be connected to another instance, which doesn't have to check it again.
+	if p.instances == nil && !p.isConnected(req.To) {
 		return
 	}
 
@@ -502,9 +528,22 @@ func (p *PopSocket) typing(ctx context.Context, client client, req *ipc.ContentT
 			Typing: &ipc.ContentTyping{Convid: req.Convid, To: req.To, From: from, Typing: req.Typing},
 		},
 	})
+	if p.instances != nil {
+		p.instances.publish(typingKind, encoded, req.To)
+	}
+	p.deliverTyping(encoded, req.To)
+}
+
+func (p *PopSocket) deliverTyping(encoded []byte, userID int32) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	for _, c := range p.clients[req.To] {
+	for _, c := range p.clients[userID] {
 		p.offer(c, encoded)
 	}
+}
+
+func (p *PopSocket) isConnected(userID int32) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.clients[userID]) > 0
 }

@@ -79,8 +79,10 @@ type PopSocket struct {
 	broadcast   chan []byte
 	clients     map[int32]map[string]client
 	limits      *limits
-	register    chan *Client
-	unregister  chan *Client
+	// instances is nil when this is the only one.
+	instances  *instances
+	register   chan *Client
+	unregister chan *Client
 	// done is closed when nothing manages the connections anymore.
 	done       <-chan struct{}
 	uncleared  unclearedConvos
@@ -212,6 +214,17 @@ func (p *PopSocket) Start(ctx context.Context) error {
 	connCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 	p.done = connCtx.Done()
+
+	if p.instances != nil {
+		// Before anyone can connect, it has to know which messages they already get.
+		if err := p.joinInstances(ctx, connCtx); err != nil {
+			return err
+		}
+		defer func() {
+			cancel()
+			p.instances.running.Wait()
+		}()
+	}
 
 	go p.manageConnections(connCtx)
 	if store, ok := p.sessionStore.(sessionSweeper); ok {

@@ -32,7 +32,9 @@ type ReadUpdate struct {
 	// LastSeen is the id of the latest message that wasn't read yet, or 0 when there
 	// is none that the sender can know about.
 	LastSeen int64
-	// Changed is whether there were any, also when the sender can't know about it.
+	// LastRead is the same, also when the sender can't know about it.
+	LastRead int64
+	// Changed is whether there were any.
 	Changed bool
 }
 
@@ -47,6 +49,7 @@ type messageStore struct {
 	flights convosFlights
 	// limitInbox is whether convos only have the latest inboxMessages each.
 	limitInbox bool
+	uncached   bool
 }
 
 // inboxMessages is how many messages of each conversation are in a limited inbox.
@@ -92,6 +95,13 @@ func WithLimitedInbox(limited bool) messageStoreOption {
 	return func(ms *messageStore) { ms.limitInbox = limited }
 }
 
+// WithCache is whether convos are cached, which they are by default. They can't be
+// with several instances: one that can't reach Valkey couldn't clear the cache, and
+// the others wouldn't know that it's old.
+func WithCache(cached bool) messageStoreOption {
+	return func(ms *messageStore) { ms.uncached = !cached }
+}
+
 // NewMessageStore creates a new instance of messageStore.
 func NewMessageStore(cache valkey.Client, db db.DB, opts ...messageStoreOption) *messageStore {
 	ms := &messageStore{
@@ -127,6 +137,10 @@ func (ms *messageStore) encodedConvos(ctx context.Context, userID int32) ([]byte
 
 // loadConvos gets convos in the cache, or else in the database.
 func (ms *messageStore) loadConvos(ctx context.Context, userID int32) ([]byte, error) {
+	if ms.uncached {
+		return ms.queryConvos(ctx, userID)
+	}
+
 	cached, lease := ms.convosInCache(ctx, userID)
 	if cached != nil {
 		return cached, nil
@@ -171,6 +185,9 @@ type queriedConvo struct {
 // come in, an inbox can have too many to decode all of them first.
 func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, error) {
 	batch := &pgx.Batch{}
+	// All from the same moment. Otherwise a message could be counted as unread without
+	// being in there, and be counted again when it's delivered.
+	batch.Queue(`BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`)
 	// The first user of each conversation is who it's with, which is only the
 	// user themselves when nobody else is in it.
 	batch.Queue(`
@@ -202,9 +219,13 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		FROM "Message"
 		WHERE "recipientId" = $1 AND read = false AND "fromSelf" = false
 		GROUP BY "convId"`, userID)
+	batch.Queue(`COMMIT`)
 	results := ms.db.SendBatch(ctx, batch)
 	defer func() { _ = results.Close() }()
 
+	if _, err := results.Exec(); err != nil {
+		return nil, fmt.Errorf("beginning: %w", err)
+	}
 	rows, err := results.Query()
 	if err != nil {
 		return nil, fmt.Errorf("querying conversations: %w", err)
@@ -327,6 +348,13 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 	return encoded, nil
 }
 
+// savedAt is the clock of the database. The inbox is in this order, and the clocks
+// of several servers are never exactly the same.
+const savedAt = `date_trunc('milliseconds', clock_timestamp())`
+
+// createdAtFormat always has the same length, so that it sorts as text.
+const createdAtFormat = "2006-01-02T15:04:05.000Z"
+
 // Save adds a message to its conversation, which is started when there is none yet.
 func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error) {
 	// Everything is in one batch, for a single round trip. It isn't in an explicit
@@ -340,10 +368,14 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	}
 	saved := false
 	insert.QueryRow(func(row pgx.Row) error {
-		err := row.Scan(&msg.Id, &msg.Convid)
+		var createdAt time.Time
+		err := row.Scan(&msg.Id, &msg.Convid, &createdAt)
 		saved = err == nil
 		if db.IsNoRows(err) {
 			return nil
+		}
+		if saved {
+			msg.CreatedAt = createdAt.UTC().Format(createdAtFormat)
 		}
 		return err
 	})
@@ -406,13 +438,13 @@ func queueMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
 
 	return batch.Queue(
 		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-		SELECT c.convid, $2::int, $3::int, $4::text, $5::timestamptz, $6::boolean, $7::boolean
+		SELECT c.convid, $2::int, $3::int, $4::text, `+savedAt+`, $5::boolean, $6::boolean
 		FROM "Conversation" c
 		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
 		JOIN "_ConversationToUser" recipient ON recipient."A" = c.id AND recipient."B" = $2::int
 		WHERE c.convid = $1
-		RETURNING id, "convId"::text`,
-		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
+		RETURNING id, "convId"::text, "createdAt"`,
+		msg.Convid, msg.To, msg.From, msg.Content, msg.FromSelf, msg.Read,
 	)
 }
 
@@ -437,11 +469,11 @@ func queueFirstMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
 		msg.From, msg.To, uuid.NewString())
 	return batch.Queue(
 		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-		SELECT existing.convid, $2::int, $1::int, $3::text, $4::timestamptz, $5::boolean, $6::boolean
+		SELECT existing.convid, $2::int, $1::int, $3::text, `+savedAt+`, $4::boolean, $5::boolean
 		FROM (`+between+`) AS existing
 		ORDER BY existing.id LIMIT 1
-		RETURNING id, "convId"::text`,
-		msg.From, msg.To, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
+		RETURNING id, "convId"::text, "createdAt"`,
+		msg.From, msg.To, msg.Content, msg.FromSelf, msg.Read,
 	)
 }
 
@@ -459,14 +491,15 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
       coalesce(max(id) FILTER (
         WHERE NOT EXISTS (SELECT FROM "User" WHERE id IN ($2, $3) AND NOT "showSeen")
       ), 0),
-      count(*) > 0
+      coalesce(max(id), 0)
     FROM updated
   `
 
 	var update ReadUpdate
-	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&update.LastSeen, &update.Changed); err != nil {
+	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&update.LastSeen, &update.LastRead); err != nil {
 		return &ipc.ContentMarkAsReadResponse{}, ReadUpdate{}, err
 	}
+	update.Changed = update.LastRead > 0
 
 	return &ipc.ContentMarkAsReadResponse{
 		Convid: msg.Convid,

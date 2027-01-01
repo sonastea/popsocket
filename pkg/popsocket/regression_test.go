@@ -21,6 +21,7 @@ import (
 	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	mock_db "github.com/sonastea/popsocket/internal/mock/db"
 	"github.com/sonastea/popsocket/pkg/testutil"
@@ -89,7 +90,8 @@ func (fakeRows) Next() bool   { return false }
 func (fakeRows) Close()       {}
 func (r fakeRows) Err() error { return r.err }
 
-func (b *fakeBatch) Close() error { return nil }
+func (b *fakeBatch) Close() error                     { return nil }
+func (b *fakeBatch) Exec() (pgconn.CommandTag, error) { return pgconn.CommandTag{}, nil }
 func (b *fakeBatch) Query() (pgx.Rows, error) {
 	b.queries++
 	if b.queries == b.failAt {
