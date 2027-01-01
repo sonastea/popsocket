@@ -327,51 +327,20 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 	return encoded, nil
 }
 
-// Save upserts a Conversations between users and adds or updates connected messages to the db.
+// Save adds a message to its conversation, which is started when there is none yet.
 func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error) {
-	if msg.Convid == "" {
-		if err := ms.startConversation(ctx, msg); err != nil {
-			return nil, err
-		}
-	}
-
 	// Everything is in one batch, for a single round trip. It isn't in an explicit
 	// transaction, but PostgreSQL still rolls back all of it when a statement fails.
 	batch := &pgx.Batch{QueuedQueries: make([]*pgx.QueuedQuery, 0, 5)}
-	// Waits for anyone else creating it. Statements after this one see theirs.
-	batch.Queue(`INSERT INTO "Conversation" (convid) VALUES ($1)
-		ON CONFLICT (convid) DO NOTHING`, msg.Convid)
-
-	// Only when nobody is in it yet, messages don't have to wait for each other after
-	// that. Whoever waits for it here sees who was added in the next statement.
-	batch.Queue(`SELECT FROM "Conversation" c
-		WHERE c.convid = $1
-			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id)
-		FOR NO KEY UPDATE`, msg.Convid)
-
-	// Only those who are in a conversation can send to it, and only to each other.
-	// Nobody is ever added to one that has somebody in it, they could read everything
-	// that was said before. That includes notes to yourself.
-	batch.Queue(`INSERT INTO "_ConversationToUser" ("A", "B")
-		SELECT c.id, member.id
-		FROM "Conversation" c
-		CROSS JOIN (VALUES ($2::int), ($3::int)) AS member(id)
-		WHERE c.convid = $1
-			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id)
-		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
-
+	var insert *pgx.QueuedQuery
+	if msg.Convid == "" {
+		insert = queueFirstMessage(batch, msg)
+	} else {
+		insert = queueMessage(batch, msg)
+	}
 	saved := false
-	batch.Queue(
-		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-		SELECT c.convid, $2::int, $3::int, $4::text, $5::timestamptz, $6::boolean, $7::boolean
-		FROM "Conversation" c
-		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
-		JOIN "_ConversationToUser" recipient ON recipient."A" = c.id AND recipient."B" = $2::int
-		WHERE c.convid = $1
-		RETURNING id`,
-		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
-	).QueryRow(func(row pgx.Row) error {
-		err := row.Scan(&msg.Id)
+	insert.QueryRow(func(row pgx.Row) error {
+		err := row.Scan(&msg.Id, &msg.Convid)
 		saved = err == nil
 		if db.IsNoRows(err) {
 			return nil
@@ -410,10 +379,47 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	return msg, nil
 }
 
-// startConversation sets the convid to the one both users already have, or else to
-// a new one. They can send several messages before they know it.
-func (ms *messageStore) startConversation(ctx context.Context, msg *ipc.Message) error {
-	batch := &pgx.Batch{}
+// queueMessage is for a message with a convid, and returns the query that inserts
+// it. That doesn't have a row when one of them isn't in the conversation.
+func queueMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
+	// Waits for anyone else creating it. Statements after this one see theirs.
+	batch.Queue(`INSERT INTO "Conversation" (convid) VALUES ($1)
+		ON CONFLICT (convid) DO NOTHING`, msg.Convid)
+
+	// Only when nobody is in it yet, messages don't have to wait for each other after
+	// that. Whoever waits for it here sees who was added in the next statement.
+	batch.Queue(`SELECT FROM "Conversation" c
+		WHERE c.convid = $1
+			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id)
+		FOR NO KEY UPDATE`, msg.Convid)
+
+	// Only those who are in a conversation can send to it, and only to each other.
+	// Nobody is ever added to one that has somebody in it, they could read everything
+	// that was said before. That includes notes to yourself.
+	batch.Queue(`INSERT INTO "_ConversationToUser" ("A", "B")
+		SELECT c.id, member.id
+		FROM "Conversation" c
+		CROSS JOIN (VALUES ($2::int), ($3::int)) AS member(id)
+		WHERE c.convid = $1
+			AND NOT EXISTS (SELECT FROM "_ConversationToUser" WHERE "A" = c.id)
+		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
+
+	return batch.Queue(
+		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
+		SELECT c.convid, $2::int, $3::int, $4::text, $5::timestamptz, $6::boolean, $7::boolean
+		FROM "Conversation" c
+		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
+		JOIN "_ConversationToUser" recipient ON recipient."A" = c.id AND recipient."B" = $2::int
+		WHERE c.convid = $1
+		RETURNING id, "convId"::text`,
+		msg.Convid, msg.To, msg.From, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
+	)
+}
+
+// queueFirstMessage is for a message without a convid, and returns the query that
+// inserts it. It's for the conversation both users already have, or else a new one:
+// they can send several messages before they know it.
+func queueFirstMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
 	// Statements after this one see what somebody else did while it waited.
 	batch.Queue(`SELECT pg_advisory_xact_lock(least($1::int, $2::int), greatest($1::int, $2::int))`, msg.From, msg.To)
 	const between = `
@@ -429,9 +435,14 @@ func (ms *messageStore) startConversation(ctx context.Context, msg *ipc.Message)
 		INSERT INTO "_ConversationToUser" ("A", "B")
 		SELECT created.id, member.id FROM created, (SELECT $1::int UNION SELECT $2::int) AS member(id)`,
 		msg.From, msg.To, uuid.NewString())
-	batch.Queue(`SELECT convid::text FROM (`+between+`) AS existing ORDER BY id LIMIT 1`, msg.From, msg.To).
-		QueryRow(func(row pgx.Row) error { return row.Scan(&msg.Convid) })
-	return ms.db.SendBatch(ctx, batch).Close()
+	return batch.Queue(
+		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
+		SELECT existing.convid, $2::int, $1::int, $3::text, $4::timestamptz, $5::boolean, $6::boolean
+		FROM (`+between+`) AS existing
+		ORDER BY existing.id LIMIT 1
+		RETURNING id, "convId"::text`,
+		msg.From, msg.To, msg.Content, msg.CreatedAt, msg.FromSelf, msg.Read,
+	)
 }
 
 // UpdateAsRead updates the message's read status in the `ContentMarkAsRead` as read in the database.

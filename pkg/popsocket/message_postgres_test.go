@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
+	"github.com/sonastea/popsocket/pkg/db"
 )
 
 // Count SQL executions and driver calls, including transaction control; a batch
@@ -554,4 +555,49 @@ func TestMessageStoreSavePostgresCompetingRecipients(t *testing.T) {
 		}
 	}
 	assertSaveRows(t, pool, conversations, 2*conversations, conversations)
+}
+
+// The conversation and its first message are saved together, or not at all.
+func TestMessageStoreSavePostgresFirstMessage(t *testing.T) {
+	for _, self := range []bool{false, true} {
+		t.Run(fmt.Sprintf("self=%t", self), func(t *testing.T) {
+			pool, counts := newSavePostgres(t)
+			store := NewMessageStore(nil, pool)
+			first := func(content string) *ipc.Message {
+				msg := saveTestMessage("")
+				msg.Content = &content
+				if self {
+					msg.To, msg.FromSelf = msg.From, true
+				}
+				return msg
+			}
+			if saved, err := store.Save(t.Context(), first("\x00")); saved != nil || !isInvalidValue(err) {
+				t.Errorf("Save = %v, %v; want an invalid value", saved, err)
+			}
+			unknown := first("hello")
+			unknown.To, unknown.FromSelf = 999, false
+			if saved, err := store.Save(t.Context(), unknown); saved != nil || !db.IsForeignKeyViolation(err) {
+				t.Errorf("Save = %v, %v; want an unknown recipient", saved, err)
+			}
+			assertSaveRows(t, pool, 0, 0, 0)
+
+			convids := map[string]bool{}
+			for i := range 2 {
+				counts.reset()
+				msg := first("hello")
+				if _, err := store.Save(t.Context(), msg); err != nil {
+					t.Fatal(err)
+				}
+				counts.assertRoundTrips(t, 1)
+				if msg.Id == 0 || uuid.Validate(msg.Convid) != nil {
+					t.Errorf("saved with id %d in %q", msg.Id, msg.Convid)
+				}
+				convids[msg.Convid] = true
+				assertSaveRows(t, pool, 1, map[bool]int{false: 2, true: 1}[self], i+1)
+			}
+			if len(convids) != 1 {
+				t.Errorf("saved in %v, want one conversation", convids)
+			}
+		})
+	}
 }
