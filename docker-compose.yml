@@ -3,7 +3,7 @@ networks:
     external: true
 
 services:
-  # Only one instance, see docs/instances.md
+  # Only one instance, unless docker-compose.multi.yml is used too
   popsocket:
     build:
       context: .
