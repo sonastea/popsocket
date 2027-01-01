@@ -18,9 +18,9 @@ services:
       - REDIS_URL=kpoppop_redis:6379
       - DATABASE_URL=${DATABASE_URL}
       - SESSION_SECRET_KEY=${SESSION_SECRET_KEY}
-      # Only the latest 50 messages of each conversation. Turn it on once kpoppop
-      # gets older ones when scrolling up
-      - LIMIT_INBOX=${LIMIT_INBOX:-false}
+      # Only the latest 50 messages of each conversation. Turn it off for a kpoppop
+      # that doesn't get older ones when scrolling up
+      - LIMIT_INBOX=${LIMIT_INBOX:-true}
       # json for the OpenTelemetry Collector, or pretty. And debug, info, warn or error
       - LOG_FORMAT=${LOG_FORMAT:-json}
       - LOG_LEVEL=${LOG_LEVEL:-info}

@@ -118,11 +118,12 @@ func loadLogger(w io.Writer) (*slog.Logger, error) {
 	return popsocket.NewLogger(w, format, level), nil
 }
 
-// loadLimitInbox reports whether LIMIT_INBOX is set, which is off by default.
+// loadLimitInbox reports whether LIMIT_INBOX is on, which it is by default. Only a
+// kpoppop that can't load older messages needs it to be off.
 func loadLimitInbox() (bool, error) {
 	value := os.Getenv("LIMIT_INBOX")
 	if value == "" {
-		return false, nil
+		return true, nil
 	}
 	limited, err := strconv.ParseBool(value)
 	if err != nil {

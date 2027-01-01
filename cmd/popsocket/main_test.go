@@ -62,7 +62,7 @@ func TestRunMissingConfiguration(t *testing.T) {
 }
 
 func TestLoadLimitInbox(t *testing.T) {
-	for value, want := range map[string]bool{"": false, "false": false, "true": true, "1": true} {
+	for value, want := range map[string]bool{"": true, "false": false, "true": true, "1": true} {
 		t.Setenv("LIMIT_INBOX", value)
 		if got, err := loadLimitInbox(); got != want || err != nil {
 			t.Errorf("%q: %t, %v; want %t", value, got, err, want)
