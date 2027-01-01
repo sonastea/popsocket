@@ -49,21 +49,16 @@ func isValkeyUnavailable(err error) bool {
 	return isNetwork || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
-// NewValkeyClient returns an instance of ValkeyClient with the provided options.
-// Everything works without the cache, so Valkey doesn't have to be available yet: a
+// NewValkeyClient returns an instance of ValkeyClient.
+// Messages also arrive without it, so Valkey doesn't have to be available yet: a
 // client for a single address connects when it's used. It can't find out then that
 // the address is of a cluster, which needs a restart.
-func NewValkeyClient(opts ...valkey.ClientOption) (valkey.Client, error) {
+func NewValkeyClient() (valkey.Client, error) {
 	addr := loadValkeyInitAddress()
 
 	options := valkey.ClientOption{
-		InitAddress: addr,
-	}
-
-	for _, opt := range opts {
-		if opt.DisableCache {
-			options.DisableCache = true
-		}
+		InitAddress:  addr,
+		DisableCache: true, // It's only used for pub/sub.
 	}
 
 	client, err := valkey.NewClient(options)
@@ -74,7 +69,7 @@ func NewValkeyClient(opts ...valkey.ClientOption) (valkey.Client, error) {
 		return nil, err
 	}
 
-	Logger().LogAttrs(context.Background(), slog.LevelWarn, "starting without the cache", ErrorAttr(err))
+	Logger().LogAttrs(context.Background(), slog.LevelWarn, "starting without valkey", ErrorAttr(err))
 	// With this it also returns a client when it can't connect.
 	options.ForceSingleClient = true
 	if client, err = valkey.NewClient(options); client == nil {

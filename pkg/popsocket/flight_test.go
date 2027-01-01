@@ -119,11 +119,7 @@ func TestFlightIsCancelledWithoutWaiters(t *testing.T) {
 	})
 }
 
-// Also without a cache, that's when it matters most.
 func TestTabsShareQueries(t *testing.T) {
-	server, cache := newTestCache(t)
-	server.SetError("ERR unavailable")
-	captureLogger(t, 0)
 	var queries atomic.Int32
 	release := make(chan struct{})
 	database := mock_db.New(t)
@@ -132,7 +128,7 @@ func TestTabsShareQueries(t *testing.T) {
 		<-release
 		return &fakeBatch{}
 	}
-	store := NewMessageStore(cache, database)
+	store := NewMessageStore(database)
 	errs := make(chan error, maxConnections)
 	for range maxConnections {
 		go func() {

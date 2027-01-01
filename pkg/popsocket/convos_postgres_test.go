@@ -16,7 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// poolDB does something after convos are queried, but before they're cached.
+// poolDB does something after convos are queried.
 type poolDB struct {
 	db.DB
 	pool    *pgxpool.Pool
@@ -91,110 +91,47 @@ func assertConvos(t *testing.T, convos *ipc.ContentConversationsResponse) {
 }
 
 func TestConvosPostgres(t *testing.T) {
-	pool, server, cache := newConvosPostgres(t)
-	store := NewMessageStore(cache, pool)
-	p := &PopSocket{MessageService: NewMessageService(store)}
-	for _, state := range []string{"miss", "hit"} {
-		encoded, err := p.encodedConvos(t.Context(), 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var event ipc.EventMessage
-		if err := proto.Unmarshal(encoded, &event); err != nil || event.Event != ipc.EventType_CONVERSATIONS {
-			t.Fatalf("%s: %v, %v", state, &event, err)
-		}
-		assertConvos(t, event.GetRespConvos())
-		if ttl := server.TTL(convosKey(1)); ttl != convosTTL {
-			t.Errorf("%s: TTL = %v, want %v", state, ttl, convosTTL)
-		}
+	pool, _, _ := newConvosPostgres(t)
+	store := NewMessageStore(pool)
+	encoded, err := (&PopSocket{MessageService: NewMessageService(store)}).encodedConvos(t.Context(), 1)
+	if err != nil {
+		t.Fatal(err)
 	}
+	var event ipc.EventMessage
+	if err := proto.Unmarshal(encoded, &event); err != nil || event.Event != ipc.EventType_CONVERSATIONS {
+		t.Fatalf("%v, %v", &event, err)
+	}
+	assertConvos(t, event.GetRespConvos())
 	convos, err := store.Convos(t.Context(), 1)
 	if err != nil {
-		t.Fatal(err)
-	}
-	assertConvos(t, convos)
-
-	// Earlier versions cached them forever.
-	cached, err := server.Get(convosKey(1))
-	if err != nil {
-		t.Fatal(err)
-	}
-	server.Del(convosKey(1))
-	if err := server.Set(convosKey(1), cached); err != nil {
-		t.Fatal(err)
-	}
-	if ttl := server.TTL(convosKey(1)); ttl != 0 {
-		t.Fatalf("TTL = %v, want none", ttl)
-	}
-	if _, err := store.Convos(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if ttl := server.TTL(convosKey(1)); ttl != convosTTL {
-		t.Errorf("TTL of convos without one = %v, want %v", ttl, convosTTL)
-	}
-
-	// Something else in the cache is a miss.
-	if err := server.Set(convosKey(1), "corrupt"); err != nil {
-		t.Fatal(err)
-	}
-	if convos, err = store.Convos(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	assertConvos(t, convos)
-
-	// So is a cache that doesn't work, rather than an empty inbox.
-	server.SetError("ERR unavailable")
-	if convos, err = store.Convos(t.Context(), 1); err != nil {
 		t.Fatal(err)
 	}
 	assertConvos(t, convos)
 }
 
 func TestConvosPostgresEmptyInbox(t *testing.T) {
-	pool, _, cache := newConvosPostgres(t)
-	p := &PopSocket{MessageService: NewMessageService(NewMessageStore(cache, pool))}
-	for range 2 { // From the database, then from the cache
-		encoded, err := p.encodedConvos(t.Context(), 999)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var event ipc.EventMessage
-		// kpoppop waits for a response that has it, even when it's empty.
-		if err := proto.Unmarshal(encoded, &event); err != nil || event.GetRespConvos() == nil {
-			t.Fatalf("%v, %v", &event, err)
-		}
-	}
-}
-
-func TestConvosPostgresAreNotCachedWhenTheyChange(t *testing.T) {
-	pool, server, cache := newConvosPostgres(t)
-	p := &PopSocket{Valkey: cache}
-	hooked := &poolDB{pool: pool, onClose: func() { p.delConvosCache(t.Context(), 1, 2) }}
-	store := NewMessageStore(cache, hooked)
-	if _, err := store.Convos(t.Context(), 1); err != nil {
+	pool, _, _ := newConvosPostgres(t)
+	p := &PopSocket{MessageService: NewMessageService(NewMessageStore(pool))}
+	encoded, err := p.encodedConvos(t.Context(), 999)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if server.Exists(convosKey(1)) {
-		t.Error("cached convos from before the change")
-	}
-	hooked.onClose = func() {}
-	if _, err := store.Convos(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	if !server.Exists(convosKey(1)) {
-		t.Error("convos weren't cached")
+	var event ipc.EventMessage
+	// kpoppop waits for a response that has it, even when it's empty.
+	if err := proto.Unmarshal(encoded, &event); err != nil || event.GetRespConvos() == nil {
+		t.Fatalf("%v, %v", &event, err)
 	}
 }
 
 func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 	pool, _, cache := newConvosPostgres(t)
-	store := NewMessageStore(cache, pool)
+	store := NewMessageStore(pool)
 	logger, _ := newTestLogger()
 	p := &PopSocket{logger: logger, Valkey: cache, clients: make(map[int32]map[string]client)}
 	c := newClient(context.WithValue(t.Context(), USER_ID_KEY, int32(1)), "conn", nil)
 	p.clients[1] = map[string]client{"conn": c}
 	reads := 0
-	p.messageStore = NewMessageStore(cache, &poolDB{pool: pool, onClose: func() {
+	p.messageStore = NewMessageStore(&poolDB{pool: pool, onClose: func() {
 		if reads++; reads > 1 {
 			return
 		}
@@ -203,7 +140,6 @@ func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 		if _, err := store.Save(t.Context(), msg); err != nil {
 			t.Error(err)
 		}
-		p.delConvosCache(t.Context(), 1, 2)
 		p.processRegularMessage(toWireFormat(msg), msg)
 	}})
 	p.conversations(t.Context(), c)
@@ -226,7 +162,7 @@ func TestConversationsIncludeMessageDeliveredMeanwhile(t *testing.T) {
 // Messages are encoded in chunks, none of them can get lost or end up in another
 // conversation in between two chunks.
 func TestConvosPostgresLargeInbox(t *testing.T) {
-	pool, _, cache := newConvosPostgres(t)
+	pool, _, _ := newConvosPostgres(t)
 	sizes := []int{0, 1, 2, 100, 127, 128, 5000, minChunkSize, maxChunkSize + 1}
 	contents := make([]string, len(sizes))
 	for i, size := range sizes {
@@ -256,7 +192,7 @@ func TestConvosPostgresLargeInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	convos, err := NewMessageStore(cache, pool).Convos(t.Context(), 1)
+	convos, err := NewMessageStore(pool).Convos(t.Context(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +213,7 @@ func TestConvosPostgresLargeInbox(t *testing.T) {
 }
 
 func TestConvosPostgresLimitedInbox(t *testing.T) {
-	pool, _, cache := newConvosPostgres(t)
+	pool, _, _ := newConvosPostgres(t)
 	// Many at the same time, those are in the order of their id. The oldest one
 	// has the highest id.
 	if _, err := pool.Exec(t.Context(), `
@@ -295,11 +231,7 @@ func TestConvosPostgresLimitedInbox(t *testing.T) {
 		limited     bool
 		first, want int
 	}{{true, 70, inboxMessages}, {false, 0, 121}} {
-		// Another cache for each, it doesn't know which of them it has.
-		if err := cache.Do(t.Context(), cache.B().Flushall().Build()).Error(); err != nil {
-			t.Fatal(err)
-		}
-		convos, err := NewMessageStore(cache, pool, WithLimitedInbox(tc.limited)).Convos(t.Context(), 1)
+		convos, err := NewMessageStore(pool, WithLimitedInbox(tc.limited)).Convos(t.Context(), 1)
 		if err != nil {
 			t.Fatal(err)
 		}

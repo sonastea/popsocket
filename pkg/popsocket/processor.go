@@ -14,7 +14,6 @@ import (
 	"github.com/coder/websocket"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
-	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -100,17 +99,15 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 	m, err := p.messageStore.Save(saveCtx, parsed.Message)
-	// Nothing changed when it was rejected. The recipient can be anyone, who would
-	// have to get their convos from the database again.
 	if errorType := saveRejection(err); errorType != "" {
 		p.logRejected(ctx, client, errorType)
 		return
 	}
-	// Every message makes the cached convos of both users stale, not only the
-	// first one. After saving, so that they can't be cached again without it.
-	// Also after an error, it can still have been saved.
-	p.delConvosCache(ctx, parsed.Message.To, parsed.Message.From)
 	if err != nil {
+		// It can still have been saved, and is found in the database then.
+		if p.instances != nil {
+			p.instances.hadTrouble()
+		}
 		p.clientLogger(client).LogAttrs(ctx, slog.LevelError, "message save failed", ErrorAttr(err))
 		return
 	}
@@ -394,57 +391,12 @@ func wrapConvos(convos []byte) []byte {
 	return protowire.AppendBytes(b, convos)
 }
 
-// convosKey builds the cache key for a user's convos payload
-// ("convos:<id>") without going through fmt.Sprintf's reflection.
-func convosKey(userID int32) string {
-	return "convos:" + strconv.FormatInt(int64(userID), 10)
-}
-
-// convosLeaseKey builds the key of the lease that is needed to cache the convos
-// of a user. The braces keep both keys together in a cluster.
-func convosLeaseKey(userID int32) string {
-	return "lease:{" + convosKey(userID) + "}"
-}
-
-// delConvosCache is a helper function that removes the convo:key between two
-// users to avoid retrieving stale convos when processing regular messages. Also
-// removes the leases, for convos that are being read from before the change.
-func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int32) {
-	if p.instances != nil {
-		return // Nothing is cached.
-	}
-	// The change is there, even when the client that made it isn't anymore.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cacheTimeout)
-	defer cancel()
-	cmds := make([]valkey.Completed, 0, 2)
-	cmds = append(cmds, p.Valkey.B().Del().Key(convosKey(to_id), convosLeaseKey(to_id)).Build().ToRetryable())
-	if from_id != to_id {
-		cmds = append(cmds, p.Valkey.B().Del().Key(convosKey(from_id), convosLeaseKey(from_id)).Build().ToRetryable())
-	}
-	for i, result := range p.Valkey.DoMulti(ctx, cmds...) {
-		if err := result.Error(); err != nil {
-			userID := []int32{to_id, from_id}[i]
-			logger, ok := loggerFrom(ctx)
-			if !ok {
-				logger = p.log().With(userIDAttr(userID))
-			}
-			logger.LogAttrs(ctx, slog.LevelWarn, "conversations cache clear failed", ErrorAttr(err))
-			p.clearConvosLater(userID)
-		}
-	}
-}
-
 // read handles the logic of marking a message as read by calling to
-// messageStore.UpdateAsRead and invalidating the cache of stale convos.
+// messageStore.UpdateAsRead and telling both users.
 func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkAsRead) {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 	result, update, err := p.messageStore.UpdateAsRead(readCtx, m)
-	// Only when something changed, or can have: anyone can be in the request, who
-	// would have to get their convos from the database again.
-	if update.Changed || err != nil && !isInvalidValue(err) {
-		p.delConvosCache(ctx, m.To, m.From)
-	}
 	if err != nil {
 		level := slog.LevelError
 		if isInvalidValue(err) {

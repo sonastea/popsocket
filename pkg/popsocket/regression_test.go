@@ -1,7 +1,6 @@
 package popsocket
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -42,7 +41,7 @@ func (s *funcStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, e
 
 func (s *funcStore) UpdateAsRead(ctx context.Context, _ *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, ReadUpdate, error) {
 	result, err := s.read(ctx)
-	return result, ReadUpdate{Changed: err == nil}, err
+	return result, ReadUpdate{}, err
 }
 
 func (s *funcStore) encodedConvos(context.Context, int32) ([]byte, error) { return s.encode() }
@@ -103,15 +102,11 @@ func (b *fakeBatch) Query() (pgx.Rows, error) {
 func TestConvosDatabaseErrorIsNotAnEmptyInbox(t *testing.T) {
 	for failAt, name := range map[int]string{1: "conversations", 2: "messages", 3: "unread"} {
 		t.Run(name, func(t *testing.T) {
-			server, cache := newTestCache(t)
 			database := mock_db.New(t)
 			database.SendBatchFunc = func(context.Context, *pgx.Batch) pgx.BatchResults { return &fakeBatch{failAt: failAt} }
-			p := &PopSocket{MessageService: NewMessageService(NewMessageStore(cache, database))}
+			p := &PopSocket{MessageService: NewMessageService(NewMessageStore(database))}
 			if encoded, err := p.encodedConvos(t.Context(), 1); err == nil {
 				t.Errorf("encodedConvos() = %q, want an error", encoded)
-			}
-			if server.Exists(convosKey(1)) {
-				t.Error("cached convos that couldn't be read")
 			}
 		})
 	}
@@ -674,9 +669,8 @@ func TestShutdownWaitsForSave(t *testing.T) {
 	}
 }
 
-// Somebody can cache convos from before the change while it's made. They have to
-// be cleared after it, whether or not it worked or the client is still there.
-func TestChangesClearTheCacheAfterwards(t *testing.T) {
+// Somebody who leaves right after sending something still did.
+func TestChangesAreNotCancelledWithTheClient(t *testing.T) {
 	read := toWireFormat(&ipc.EventMessage{
 		Event:   ipc.EventType_MARK_AS_READ,
 		Content: &ipc.EventMessage_ReqRead{ReqRead: &ipc.ContentMarkAsRead{Convid: "conversation", From: 2, To: 1}},
@@ -685,38 +679,19 @@ func TestChangesClearTheCacheAfterwards(t *testing.T) {
 		for _, err := range []error{nil, errors.New("timeout after it was committed")} {
 			t.Run(name+"/"+map[bool]string{true: "ok", false: "error"}[err == nil], func(t *testing.T) {
 				logger, _ := newTestLogger()
-				server, cache := newTestCache(t)
-				keys := []string{convosKey(1), convosLeaseKey(1), convosKey(2), convosLeaseKey(2)}
-				change := func(ctx context.Context) {
-					if ctx.Err() != nil {
-						t.Error("the change is cancelled together with the client")
-					}
-					for _, key := range keys {
-						if err := server.Set(key, "stale"); err != nil {
-							t.Error(err)
-						}
-					}
-				}
-				p := &PopSocket{logger: logger, Valkey: cache, MessageService: NewMessageService(&funcStore{
+				p := &PopSocket{logger: logger, MessageService: NewMessageService(&funcStore{
 					save: func(ctx context.Context, msg *ipc.Message) (*ipc.Message, error) {
-						change(ctx)
-						return msg, err
+						return msg, errors.Join(err, ctx.Err())
 					},
 					read: func(ctx context.Context) (*ipc.ContentMarkAsReadResponse, error) {
-						change(ctx)
-						return &ipc.ContentMarkAsReadResponse{}, err
+						return &ipc.ContentMarkAsReadResponse{}, errors.Join(err, ctx.Err())
 					},
 				})}
 				c := newClient(context.WithValue(t.Context(), USER_ID_KEY, int32(1)), "conn", nil)
 				p.clients = map[int32]map[string]client{1: {"conn": c}}
 				ctx, cancel := context.WithCancel(t.Context())
-				cancel() // Disconnected right after sending it
+				cancel()
 				p.handleMessages(ctx, c, payload)
-				for _, key := range keys {
-					if server.Exists(key) {
-						t.Errorf("%s wasn't cleared", key)
-					}
-				}
 				if want := map[bool]int{true: 1, false: 0}[err == nil]; len(c.send) != want {
 					t.Errorf("%d replies, want %d", len(c.send), want)
 				}
@@ -731,100 +706,8 @@ func TestUpdateAsReadReturnsError(t *testing.T) {
 	database.QueryRowFunc = func(context.Context, string, ...any) pgx.Row {
 		return mock_db.RowFunc(func(...any) error { return want })
 	}
-	if _, _, err := NewMessageStore(nil, database).UpdateAsRead(t.Context(), &ipc.ContentMarkAsRead{}); !errors.Is(err, want) {
+	if _, _, err := NewMessageStore(database).UpdateAsRead(t.Context(), &ipc.ContentMarkAsRead{}); !errors.Is(err, want) {
 		t.Errorf("UpdateAsRead() = %v, want %v", err, want)
-	}
-}
-
-func TestCacheErrorIsAMiss(t *testing.T) {
-	server, cache := newTestCache(t)
-	store := NewMessageStore(cache, nil)
-	if err := server.Set(convosKey(1), ""); err != nil {
-		t.Fatal(err)
-	}
-	server.SetError("ERR unavailable")
-	if cached, lease := store.convosInCache(t.Context(), 1); cached != nil || lease != "" {
-		t.Errorf("convosInCache() = %q, %q, want a miss without a lease", cached, lease)
-	}
-	server.SetError("")
-	if cached, _ := store.convosInCache(t.Context(), 1); cached == nil {
-		t.Error("cached empty inbox is a miss")
-	}
-}
-
-func TestReadingCacheDoesNotExtendIt(t *testing.T) {
-	server, cache := newTestCache(t)
-	if err := server.Set(convosKey(1), ""); err != nil {
-		t.Fatal(err)
-	}
-	server.SetTTL(convosKey(1), time.Minute)
-	if cached, _ := NewMessageStore(cache, nil).convosInCache(t.Context(), 1); cached == nil {
-		t.Fatal("cached convos are a miss")
-	}
-	if got := server.TTL(convosKey(1)); got != time.Minute {
-		t.Errorf("TTL = %v, want the remaining %v", got, time.Minute)
-	}
-}
-
-// A connection that breaks while clearing the cache doesn't leave stale convos.
-func TestClearingCacheIsRetried(t *testing.T) {
-	server := miniredis.RunT(t)
-	proxy, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer proxy.Close()
-	var dropped atomic.Bool
-	go func() {
-		for {
-			conn, err := proxy.Accept()
-			if err != nil {
-				return
-			}
-			upstream, err := net.Dial("tcp", server.Addr())
-			if err != nil {
-				conn.Close()
-				return
-			}
-			go func() { _, _ = io.Copy(conn, upstream); conn.Close() }()
-			go func() {
-				defer conn.Close()
-				defer upstream.Close()
-				b := make([]byte, 4096)
-				for {
-					n, err := conn.Read(b)
-					if err != nil || bytes.Contains(b[:n], []byte("\r\nDEL\r\n")) && dropped.CompareAndSwap(false, true) {
-						return
-					}
-					if _, err := upstream.Write(b[:n]); err != nil {
-						return
-					}
-				}
-			}()
-		}
-	}()
-	cache, err := valkey.NewClient(valkey.ClientOption{
-		InitAddress: []string{proxy.Addr().String()}, DisableCache: true,
-		ForceSingleClient: true, // Or it finds the address behind the proxy
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cache.Close()
-	for _, id := range []int32{1, 2} {
-		if err := server.Set(convosKey(id), "stale"); err != nil {
-			t.Fatal(err)
-		}
-	}
-	logger, _ := newTestLogger()
-	(&PopSocket{logger: logger, Valkey: cache}).delConvosCache(t.Context(), 1, 2)
-	if !dropped.Load() {
-		t.Fatal("the connection wasn't dropped")
-	}
-	for _, id := range []int32{1, 2} {
-		if server.Exists(convosKey(id)) {
-			t.Errorf("convos of user %d are still cached", id)
-		}
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	mock_db "github.com/sonastea/popsocket/internal/mock/db"
 	"github.com/sonastea/popsocket/pkg/db"
@@ -82,6 +83,8 @@ func TestRunServesHealth(t *testing.T) {
 	database := mock_db.New(t)
 	database.PingFunc = func(context.Context) error { return nil }
 	database.ExecFunc = func(context.Context, string, ...any) (pgconn.CommandTag, error) { return pgconn.CommandTag{}, nil }
+	database.SendBatchFunc = noMessages
+	database.QueryRowFunc = func(context.Context, string, ...any) pgx.Row { return anyRow }
 	_, wsURL, _ := startRun(t, WithDB(database))
 	// A spare connection that isn't used would hold up the shutdown.
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}

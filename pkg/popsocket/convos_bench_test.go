@@ -35,7 +35,7 @@ func BenchmarkConvosPostgres(b *testing.B) {
 			}
 			for _, limited := range []bool{false, true} {
 				b.Run(fmt.Sprintf("limited=%t", limited), func(b *testing.B) {
-					store := NewMessageStore(nil, pool, WithLimitedInbox(limited))
+					store := NewMessageStore(pool, WithLimitedInbox(limited))
 					b.ReportAllocs()
 					size := 0
 					for b.Loop() {

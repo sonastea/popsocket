@@ -76,7 +76,7 @@ func monitorSaveBenchmark(b *testing.B) func() {
 func benchmarkSave(b *testing.B, workload string, parallel bool, deliver func(*ipc.Message)) {
 	b.Helper()
 	pool, counts := newSavePostgres(b)
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	// Open the whole pool and prepare the Save statements before measuring.
 	var warm sync.WaitGroup
 	for range 8 {

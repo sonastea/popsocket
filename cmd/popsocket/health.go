@@ -27,7 +27,7 @@ const (
 )
 
 // health responds whether the database is available, nothing works without it. The
-// cache isn't part of it, everything works without that.
+// Valkey isn't part of it, messages also arrive without that.
 type health struct {
 	checkedAt time.Time
 	err       error

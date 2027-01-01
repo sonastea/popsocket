@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -15,14 +16,15 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Several instances work together in two ways, see docs/instances.md. What one of
-// them delivers is published in Valkey, for the others to deliver right away. That
-// can fail without anyone knowing, so each of them also looks for messages in the
-// database that it doesn't have yet, see catchup.go.
+// Instances that use the same database and Valkey work together in two ways, see
+// docs/instances.md. They don't know how many there are. What one of them delivers is
+// published in Valkey, for the others to deliver right away. That can fail without
+// anyone knowing, so each of them also looks for messages in the database that it
+// doesn't have yet, see catchup.go.
 
 const (
-	// instancesChannel has another number when older versions can't read the events.
-	instancesChannel = "popsocket:events:1"
+	// eventsVersion is another one when older versions can't read the events.
+	eventsVersion = "1"
 
 	// maxQueuedEvents is how many events can wait to be published.
 	maxQueuedEvents = 1024
@@ -85,10 +87,16 @@ type instances struct {
 	unpublished userSet
 	refreshes   refreshes
 	id          string
-	// advancedAt and stuck are only used by whoever catches up.
+	// channel is the same for all instances that use this database, and only those.
+	channel string
+	// The next ones are only used by whoever catches up.
 	advancedAt time.Time
 	stuck      outage
+	missing    missingEvents
 	handled    handledMessages
+	// troubleAt is when something last went wrong here that makes this instance miss
+	// what others publish, or not know its own messages. In Unix nanoseconds.
+	troubleAt atomic.Int64
 	// publishingFails is whether the last attempt did.
 	publishingFails atomic.Bool
 	// delivering is held while a message is delivered, so that what handled says about
@@ -97,13 +105,10 @@ type instances struct {
 	running    sync.WaitGroup
 }
 
-// WithInstances makes it work together with other instances, if it's not nil. The
-// store has to be one without a cache. The subscriber can't be used for anything else.
+// WithInstances makes it work together with all other instances that use the same
+// database and Valkey. The subscriber can't be used for anything else.
 func WithInstances(subscriber valkey.Client) option {
 	return func(ps *PopSocket) error {
-		if subscriber == nil {
-			return nil
-		}
 		ps.instances = newInstances(subscriber)
 		ps.logger = ps.log().With(slog.String(instanceIDKey, ps.instances.id))
 		return nil
@@ -116,6 +121,7 @@ func newInstances(subscriber valkey.Client) *instances {
 		queue:      make(chan instanceEvent, maxQueuedEvents),
 		refreshes:  refreshes{wake: make(chan struct{}, 1)},
 		stuck:      outage{minor: true},
+		missing:    missingEvents{outage: outage{minor: true}},
 		id:         uuid.NewString(),
 	}
 }
@@ -127,6 +133,11 @@ func (p *PopSocket) joinInstances(startCtx, ctx context.Context) error {
 	if !ok {
 		return errors.New("this message store doesn't support several instances")
 	}
+	group, err := store.groupID(startCtx)
+	if err != nil {
+		return fmt.Errorf("failed to identify the database, which other instances are found by: %w", err)
+	}
+	p.instances.channel = "popsocket:" + group + ":" + eventsVersion
 	if err := p.startCatchUp(startCtx, store); err != nil {
 		return err
 	}
@@ -180,12 +191,19 @@ func (p *PopSocket) publishEvents(ctx context.Context) {
 			events = in.nextEvents(event)
 		case <-retry.C:
 			events = in.nextEvents()
+			if len(events) == 0 && in.publishingFails.Load() {
+				// For nobody, to find out whether it works again.
+				events = append(events, instanceEvent{Instance: in.id, Kind: refreshKind, SentAt: time.Now().UnixMilli()})
+			}
 		}
 		if len(events) == 0 {
 			continue
 		}
 		err := p.publishBatch(context.WithoutCancel(ctx), events) // Also when it just stopped.
 		in.publishingFails.Store(err != nil)
+		if err != nil {
+			in.hadTrouble()
+		}
 		if err == nil {
 			failing.recovered(ctx, p.log(), "publishing to other instances recovered")
 			continue
@@ -213,6 +231,8 @@ func (p *PopSocket) publishLastEvents(ctx context.Context) {
 	}
 }
 
+func (in *instances) hadTrouble() { in.troubleAt.Store(time.Now().UnixNano()) }
+
 // nextEvents adds what is waiting to events, without waiting for more.
 func (in *instances) nextEvents(events ...instanceEvent) []instanceEvent {
 	for len(events) < maxPublishedEvents && len(in.queue) > 0 {
@@ -236,7 +256,7 @@ func (p *PopSocket) publishBatch(ctx context.Context, events []instanceEvent) er
 		if err != nil {
 			return err // It only has types that can be encoded.
 		}
-		cmds[i] = p.Valkey.B().Publish().Channel(instancesChannel).Message(valkey.BinaryString(encoded)).Build()
+		cmds[i] = p.Valkey.B().Publish().Channel(p.instances.channel).Message(valkey.BinaryString(encoded)).Build()
 	}
 	var failed error
 	for i, result := range p.Valkey.DoMulti(ctx, cmds...) {
@@ -262,13 +282,14 @@ func (p *PopSocket) receiveEvents(ctx context.Context) {
 		}
 		// Nobody knows what was published in the meantime.
 		in.refreshes.everyone()
+		in.hadTrouble()
 		mu.Lock()
 		defer mu.Unlock()
 		failing.recovered(ctx, p.log(), "receiving from other instances recovered")
 		p.log().LogAttrs(ctx, slog.LevelInfo, "listening to other instances")
 	})
 	for {
-		err := in.subscriber.Receive(subscribeCtx, in.subscriber.B().Subscribe().Channel(instancesChannel).Build(), p.receiveEvent)
+		err := in.subscriber.Receive(subscribeCtx, in.subscriber.B().Subscribe().Channel(p.instances.channel).Build(), p.receiveEvent)
 		if ctx.Err() != nil {
 			return
 		}
@@ -328,13 +349,13 @@ func (p *PopSocket) receiveEvent(msg valkey.PubSubMessage) {
 
 // deliverOnce delivers a message, unless this instance already did. It can come from
 // a client, another instance and the database, in any order.
-func (p *PopSocket) deliverOnce(send []byte, m *ipc.Message) {
+func (p *PopSocket) deliverOnce(send []byte, m *ipc.Message) (isNew bool) {
 	in := p.instances
 	in.delivering.Lock()
 	defer in.delivering.Unlock()
 	isNew, isWrong := in.handled.add(m)
 	if !isNew {
-		return
+		return false
 	}
 	p.deliver(send, m)
 	if isWrong {
@@ -342,6 +363,7 @@ func (p *PopSocket) deliverOnce(send []byte, m *ipc.Message) {
 		// whether it was read.
 		in.refreshes.addFirst(m.To, m.From)
 	}
+	return true
 }
 
 // deliverRead delivers what was read by one of two users, to either of them.

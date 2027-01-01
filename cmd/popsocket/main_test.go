@@ -25,7 +25,6 @@ import (
 	mock_db "github.com/sonastea/popsocket/internal/mock/db"
 	"github.com/sonastea/popsocket/pkg/popsocket"
 	"github.com/sonastea/popsocket/pkg/testutil"
-	"github.com/valkey-io/valkey-go"
 )
 
 // TestRun uses a mock database to exercise the missing-session path.
@@ -36,7 +35,11 @@ func TestRun(t *testing.T) {
 		return pgconn.CommandTag{}, nil
 	}
 	var sessionQueried atomic.Bool
-	database.QueryRowFunc = func(context.Context, string, ...any) pgx.Row {
+	database.SendBatchFunc = noMessages
+	database.QueryRowFunc = func(_ context.Context, query string, _ ...any) pgx.Row {
+		if !strings.Contains(query, `"Session"`) {
+			return anyRow
+		}
 		sessionQueried.Store(true)
 		return mock_db.RowFunc(func(...any) error { return pgx.ErrNoRows })
 	}
@@ -47,6 +50,15 @@ func TestRun(t *testing.T) {
 		t.Fatal("Expected a session lookup before rejecting the request")
 	}
 }
+
+// noMessages and anyRow are what starting asks for, without a database.
+func noMessages(context.Context, *pgx.Batch) pgx.BatchResults { return emptyBatch{} }
+
+var anyRow = mock_db.RowFunc(func(...any) error { return nil })
+
+type emptyBatch struct{ pgx.BatchResults }
+
+func (emptyBatch) Close() error { return nil }
 
 func TestRunMissingConfiguration(t *testing.T) {
 	for _, key := range []string{"DATABASE_URL", "SESSION_SECRET_KEY"} {
@@ -62,29 +74,18 @@ func TestRunMissingConfiguration(t *testing.T) {
 	}
 }
 
-func TestLoadBooleans(t *testing.T) {
-	for _, test := range []struct {
-		load      func() (bool, error)
-		name      string
-		byDefault bool
-	}{
-		{loadLimitInbox, "LIMIT_INBOX", true},
-		{loadMultiInstance, "MULTI_INSTANCE", false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			for value, want := range map[string]bool{"": test.byDefault, "false": false, "true": true, "1": true} {
-				t.Setenv(test.name, value)
-				if got, err := test.load(); got != want || err != nil {
-					t.Errorf("%q: %t, %v; want %t", value, got, err, want)
-				}
-			}
-			t.Setenv(test.name, "50")
-			t.Setenv("DATABASE_URL", "postgresql://localhost:5432/popsocket_test")
-			t.Setenv("SESSION_SECRET_KEY", "test-secret")
-			if err := Run(t.Context(), nil); err == nil || !strings.Contains(err.Error(), test.name) {
-				t.Errorf("Run = %v, want an error about %s", err, test.name)
-			}
-		})
+func TestLoadLimitInbox(t *testing.T) {
+	for value, want := range map[string]bool{"": true, "false": false, "true": true, "1": true} {
+		t.Setenv("LIMIT_INBOX", value)
+		if got, err := loadLimitInbox(); got != want || err != nil {
+			t.Errorf("%q: %t, %v; want %t", value, got, err, want)
+		}
+	}
+	t.Setenv("LIMIT_INBOX", "50")
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/popsocket_test")
+	t.Setenv("SESSION_SECRET_KEY", "test-secret")
+	if err := Run(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "LIMIT_INBOX") {
+		t.Errorf("Run = %v, want an error about LIMIT_INBOX", err)
 	}
 }
 
@@ -268,7 +269,7 @@ func startRun(t *testing.T, opts ...runOption) (context.Context, string, string)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := popsocket.NewValkeyClient(valkey.ClientOption{DisableCache: true})
+	client, err := popsocket.NewValkeyClient()
 	if err != nil {
 		t.Fatal(err)
 	}

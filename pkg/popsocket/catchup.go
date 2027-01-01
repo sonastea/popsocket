@@ -32,15 +32,24 @@ const (
 
 	// receivedPeriod is how long an event about an earlier message can come after it.
 	receivedPeriod = 2 * maxEventAge
+
+	// missingPeriod and maxMissing are how often messages can be found that should have
+	// been published by then, before saying so. An instance that stops can cause one.
+	missingPeriod = time.Minute
+	maxMissing    = 3
 )
 
 // recentMessageStore is a MessageStore that several instances can share.
 type recentMessageStore interface {
+	// groupID is the same for stores with the same messages, and only for those.
+	groupID(ctx context.Context) (string, error)
 	// recentMessages returns messages with a higher id than after, except known ones.
 	recentMessages(ctx context.Context, after int64, known []int64) (recentMessages, error)
 }
 
 type recentMessages struct {
+	// unpublished has the ids of messages that are older than publishing one takes.
+	unpublished map[int64]struct{}
 	// writers are the transactions that can have been saving a message, right before
 	// the rest was read.
 	writers []string
@@ -50,11 +59,20 @@ type recentMessages struct {
 	lastID int64
 }
 
+// groupID has the schema too, an application can have several in the same database.
+func (ms *messageStore) groupID(ctx context.Context) (id string, err error) {
+	err = ms.db.QueryRow(ctx, `
+		SELECT concat_ws('-', s.system_identifier, d.oid, c.relnamespace)
+		FROM pg_control_system() s, pg_database d, pg_class c
+		WHERE d.datname = current_database() AND c.oid = '"Message"'::regclass`).Scan(&id)
+	return id, err
+}
+
 func (ms *messageStore) recentMessages(ctx context.Context, after int64, known []int64) (recentMessages, error) {
 	if known == nil {
 		known = []int64{} // NULL isn't the same as none.
 	}
-	var recent recentMessages
+	recent := recentMessages{unpublished: make(map[int64]struct{})}
 	batch := &pgx.Batch{}
 	// Each statement sees what was committed before it, in this order. The default can
 	// be something else.
@@ -84,17 +102,18 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 		})
 	batch.Queue(`
 		SELECT m.id, m."convId"::text, m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf",
-			coalesce(u.displayname, u.username), u.photo
+			coalesce(u.displayname, u.username), u.photo, m."createdAt" < clock_timestamp() - $4::interval
 		FROM "Message" m
 		JOIN "User" u ON u.id = m."userId"
 		WHERE m.id > $1 AND m.id <> ALL($2::bigint[]) AND m."convId" IS NOT NULL
 		ORDER BY m.id
-		LIMIT $3`, after, known, maxRecentMessages).
+		LIMIT $3`, after, known, maxRecentMessages, publishTimeout).
 		Query(func(rows pgx.Rows) error {
 			for rows.Next() {
 				var createdAt time.Time
+				var unpublished bool
 				m := &ipc.Message{}
-				if err := rows.Scan(&m.Id, &m.Convid, &m.To, &m.From, &m.Content, &createdAt, &m.FromSelf, &m.FromUser, &m.FromPhoto); err != nil {
+				if err := rows.Scan(&m.Id, &m.Convid, &m.To, &m.From, &m.Content, &createdAt, &m.FromSelf, &m.FromUser, &m.FromPhoto, &unpublished); err != nil {
 					return err
 				}
 				m.CreatedAt = createdAt.UTC().Format(createdAtFormat)
@@ -102,6 +121,9 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 					m.FromUser, m.FromPhoto = nil, nil
 				}
 				recent.messages = append(recent.messages, m)
+				if unpublished {
+					recent.unpublished[m.Id] = struct{}{}
+				}
 			}
 			return rows.Err()
 		})
@@ -310,12 +332,14 @@ func (p *PopSocket) catchUpOnce(ctx context.Context, store recentMessageStore) (
 		return true, nil
 	}
 
+	isMissing := false
 	for _, m := range recent.messages {
 		encoded, err := proto.Marshal(m)
 		if err != nil {
 			return false, fmt.Errorf("encoding message: %w", err)
 		}
-		p.deliverOnce(encoded, m)
+		_, unpublished := recent.unpublished[m.Id]
+		isMissing = p.deliverOnce(encoded, m) && unpublished || isMissing
 	}
 	if in.handled.advance(recent) {
 		in.advancedAt = time.Now()
@@ -323,5 +347,42 @@ func (p *PopSocket) catchUpOnce(ctx context.Context, store recentMessageStore) (
 	} else if open := time.Since(in.advancedAt); open > stuckCatchUpTimeout {
 		in.stuck.failed(ctx, p.log(), "a message is being saved for too long", fmt.Errorf("transaction is open for %v", open.Round(time.Second)))
 	}
+	p.checkPublished(ctx, isMissing)
 	return false, nil
+}
+
+// missingEvents is when messages were found that weren't published, while this
+// instance can reach Valkey.
+type missingEvents struct {
+	outage outage
+	at     []time.Time
+}
+
+// checkPublished warns when messages of other instances never come from Valkey. The
+// other one can use another Valkey or not be able to reach it, nobody would notice.
+func (p *PopSocket) checkPublished(ctx context.Context, isMissing bool) {
+	in, now := p.instances, time.Now()
+	missing := &in.missing
+	missing.at = slices.DeleteFunc(missing.at, func(at time.Time) bool { return now.Sub(at) > missingPeriod })
+	if isMissing && !p.explainsMissing(ctx, now) {
+		missing.at = append(missing.at, now)
+	}
+	if len(missing.at) >= maxMissing {
+		missing.outage.failed(ctx, p.log(), "messages aren't published by another instance", errNotPublished)
+	} else if len(missing.at) == 0 {
+		missing.outage.recovered(ctx, p.log(), "messages are published by other instances again")
+	}
+}
+
+var errNotPublished = errors.New("it can't reach Valkey, or REDIS_URL isn't the same")
+
+// explainsMissing reports whether something is or was just wrong here: Valkey doesn't
+// respond, or saving took so long that this instance gave up on its own messages.
+func (p *PopSocket) explainsMissing(ctx context.Context, now time.Time) bool {
+	if now.Sub(time.Unix(0, p.instances.troubleAt.Load())) < missingPeriod {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, publishTimeout)
+	defer cancel()
+	return p.Valkey.Do(ctx, p.Valkey.B().Ping().Build()).Error() != nil
 }

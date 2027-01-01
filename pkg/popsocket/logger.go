@@ -125,26 +125,6 @@ func (w libraryWriter) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-type loggerContextKey struct{}
-
-// withLogger adds the logger of a connection to its context, for the stores.
-func withLogger(ctx context.Context, l *slog.Logger) context.Context {
-	return context.WithValue(ctx, loggerContextKey{}, l)
-}
-
-func loggerFrom(ctx context.Context) (*slog.Logger, bool) {
-	l, ok := ctx.Value(loggerContextKey{}).(*slog.Logger)
-	return l, ok
-}
-
-// userLogger is for what is done for a user, with the connection if it's known.
-func userLogger(ctx context.Context, userID int32) *slog.Logger {
-	if l, ok := loggerFrom(ctx); ok {
-		return l
-	}
-	return Logger().With(userIDAttr(userID))
-}
-
 // log never returns nil, PopSockets that aren't made with New don't have a logger.
 func (p *PopSocket) log() *slog.Logger {
 	if p.logger == nil {

@@ -1,7 +1,6 @@
 package popsocket
 
 import (
-	"context"
 	"log/slog"
 	"os"
 	"reflect"
@@ -9,9 +8,6 @@ import (
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/jackc/pgx/v5"
-	mock_db "github.com/sonastea/popsocket/internal/mock/db"
-	"github.com/valkey-io/valkey-go"
 )
 
 // TestLoadValkeyInitAddress_WithValue tests that the function correctly
@@ -65,7 +61,7 @@ func TestNewValkeyClient(t *testing.T) {
 
 	t.Setenv("REDIS_URL", s.Addr())
 
-	_, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+	_, err := NewValkeyClient()
 	if err != nil {
 		t.Fatalf("New valkey client failed %v", err)
 	}
@@ -85,7 +81,7 @@ func TestNewValkeyClient_ExpectFail(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Setenv("REDIS_URL", addr)
-			if client, err := NewValkeyClient(valkey.ClientOption{DisableCache: true}); err == nil {
+			if client, err := NewValkeyClient(); err == nil {
 				client.Close()
 				t.Error("expected an error")
 			}
@@ -93,7 +89,7 @@ func TestNewValkeyClient_ExpectFail(t *testing.T) {
 	}
 }
 
-// Conversations come from the database until the cache is there.
+// Nobody else gets what is published until it is there.
 func TestValkeyCanBeUnavailableAtFirst(t *testing.T) {
 	buf := captureLogger(t, slog.LevelWarn)
 	server := miniredis.RunT(t)
@@ -112,28 +108,24 @@ func TestValkeyCanBeUnavailableAtFirst(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tt.stop()
 			t.Setenv("REDIS_URL", addr)
-			cache, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+			cache, err := NewValkeyClient()
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer cache.Close()
-			if !strings.Contains(buf.String(), "starting without the cache") {
+			if !strings.Contains(buf.String(), "starting without valkey") {
 				t.Errorf("logged %s, want a warning", buf)
 			}
-			database := mock_db.New(t)
-			database.SendBatchFunc = func(context.Context, *pgx.Batch) pgx.BatchResults { return &fakeBatch{} }
-			store := NewMessageStore(cache, database)
-			if _, err := store.Convos(t.Context(), 1); err != nil {
-				t.Errorf("Convos() without a cache: %v", err)
+			publish := func() error {
+				return cache.Do(t.Context(), cache.B().Publish().Channel("c").Message("m").Build()).Error()
+			}
+			if publish() == nil {
+				t.Error("published without valkey")
 			}
 			tt.start()
-			if _, err := store.Convos(t.Context(), 1); err != nil {
-				t.Error(err)
+			if err := publish(); err != nil {
+				t.Errorf("it isn't used once it's available: %v", err)
 			}
-			if !server.Exists(convosKey(1)) {
-				t.Error("the cache isn't used once it's available")
-			}
-			server.FlushAll()
 		})
 	}
 }

@@ -46,11 +46,6 @@ func Run(ctx context.Context, valkey valkey.Client, opts ...runOption) error {
 		return err
 	}
 
-	multiInstance, err := loadMultiInstance()
-	if err != nil {
-		return err
-	}
-
 	mux := http.NewServeMux()
 
 	rc := &runConfig{}
@@ -72,22 +67,17 @@ func Run(ctx context.Context, valkey valkey.Client, opts ...runOption) error {
 		return err
 	}
 
-	messageStore := popsocket.NewMessageStore(valkey, database,
-		popsocket.WithLimitedInbox(limitInbox), popsocket.WithCache(!multiInstance))
+	messageStore := popsocket.NewMessageStore(database, popsocket.WithLimitedInbox(limitInbox))
 	sessionStore := popsocket.NewSessionStore(database)
 
 	messageService := popsocket.NewMessageService(messageStore)
 	sessionMiddleware := popsocket.NewSessionMiddleware(sessionStore)
 
-	instances := popsocket.WithInstances(nil)
-	if multiInstance {
-		subscriber, err := popsocket.NewValkeyClient()
-		if err != nil {
-			return fmt.Errorf("failed to create valkey client for other instances: %w", err)
-		}
-		defer subscriber.Close()
-		instances = popsocket.WithInstances(subscriber)
+	subscriber, err := popsocket.NewValkeyClient()
+	if err != nil {
+		return fmt.Errorf("failed to create valkey client for other instances: %w", err)
 	}
+	defer subscriber.Close()
 
 	ps, err := popsocket.New(
 		valkey,
@@ -95,7 +85,7 @@ func Run(ctx context.Context, valkey valkey.Client, opts ...runOption) error {
 		popsocket.WithAddress(os.Getenv("POPSOCKET_ADDR")),
 		popsocket.WithMessageService(messageService),
 		popsocket.WithSessionMiddleware(sessionMiddleware),
-		instances,
+		popsocket.WithInstances(subscriber),
 	)
 	if err != nil {
 		return fmt.Errorf("failed to create PopSocket: %w", err)
@@ -147,25 +137,15 @@ func loadLogger(w io.Writer) (*slog.Logger, error) {
 // loadLimitInbox reports whether LIMIT_INBOX is on, which it is by default. Only a
 // kpoppop that can't load older messages needs it to be off.
 func loadLimitInbox() (bool, error) {
-	return loadBool("LIMIT_INBOX", true)
-}
-
-// loadMultiInstance reports whether MULTI_INSTANCE is on. Every instance needs it
-// when there is more than one, see docs/instances.md.
-func loadMultiInstance() (bool, error) {
-	return loadBool("MULTI_INSTANCE", false)
-}
-
-func loadBool(name string, byDefault bool) (bool, error) {
-	value := os.Getenv(name)
+	value := os.Getenv("LIMIT_INBOX")
 	if value == "" {
-		return byDefault, nil
+		return true, nil
 	}
-	parsed, err := strconv.ParseBool(value)
+	limited, err := strconv.ParseBool(value)
 	if err != nil {
-		return false, fmt.Errorf("%s has to be true or false: %w", name, err)
+		return false, fmt.Errorf("LIMIT_INBOX has to be true or false: %w", err)
 	}
-	return parsed, nil
+	return limited, nil
 }
 
 // checkDatabase reports whether the database is there, and has what is needed.

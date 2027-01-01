@@ -72,21 +72,20 @@ type PopSocket struct {
 	Valkey valkey.Client
 	MessageService
 	SessionMiddleware
-	// sweepOutage is only used by sweepOnce.
-	sweepOutage outage
-	httpServer  *http.Server
-	logger      *slog.Logger
-	broadcast   chan []byte
-	clients     map[int32]map[string]client
-	limits      *limits
-	// instances is nil when this is the only one.
+	// done is closed when nothing manages the connections anymore.
+	done       <-chan struct{}
+	httpServer *http.Server
+	logger     *slog.Logger
+	broadcast  chan []byte
+	clients    map[int32]map[string]client
+	limits     *limits
+	// instances is nil without WithInstances, others are ignored then.
 	instances  *instances
 	register   chan *Client
 	unregister chan *Client
-	// done is closed when nothing manages the connections anymore.
-	done       <-chan struct{}
-	uncleared  unclearedConvos
-	deliveries [256]atomic.Uint64
+	// sweepOutage is only used by sweepOnce.
+	sweepOutage outage
+	deliveries  [256]atomic.Uint64
 	// saving counts messages that can be in the inbox, but weren't delivered yet.
 	saving      [256]atomic.Int64
 	clientCount atomic.Int64
@@ -387,7 +386,7 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 	client.Conn().SetReadLimit(MaxMessageSize)
 	client.logger = p.clientLogger(client)
 
-	ctx, cancel := context.WithCancelCause(withLogger(context.Background(), client.logger))
+	ctx, cancel := context.WithCancelCause(context.Background())
 	client.cancel = cancel
 	client.release = release
 

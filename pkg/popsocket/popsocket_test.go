@@ -21,7 +21,6 @@ import (
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	mock_db "github.com/sonastea/popsocket/internal/mock/db"
 	"github.com/sonastea/popsocket/pkg/testutil"
-	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -81,7 +80,7 @@ func TestLoggingFunctions(t *testing.T) {
 
 	t.Setenv("REDIS_URL", s.Addr())
 
-	valkey, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+	valkey, err := NewValkeyClient()
 	if err != nil {
 		t.Fatalf("Expected new valkey client, got %s", err)
 	}
@@ -137,7 +136,7 @@ func TestNew(t *testing.T) {
 	defer s.Close()
 
 	t.Setenv("REDIS_URL", s.Addr())
-	valkey, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+	valkey, err := NewValkeyClient()
 	if err != nil {
 		t.Fatalf("Expected new valkey client, got %s", err)
 	}
@@ -176,7 +175,7 @@ func TestNew_Options(t *testing.T) {
 	s := miniredis.RunT(t)
 	t.Setenv("REDIS_URL", s.Addr())
 
-	valkey, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+	valkey, err := NewValkeyClient()
 	if err != nil {
 		t.Fatalf("Expected new valkey client, got %s", err)
 	}
@@ -237,7 +236,7 @@ func TestServeWs(t *testing.T) {
 		t.Fatalf("Unable to create signed cookie: %s", err)
 	}
 
-	vk, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+	vk, err := NewValkeyClient()
 	if err != nil {
 		t.Fatalf("Expected new valkey client, got %s", err)
 	}
@@ -408,7 +407,7 @@ func TestWithOpts(t *testing.T) {
 		t.Setenv("REDIS_URL", s.Addr())
 
 		addr := ":8080"
-		valkey, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+		valkey, err := NewValkeyClient()
 		if err != nil {
 			t.Fatalf("Expected new valkey client, got %s", err)
 		}
@@ -429,7 +428,7 @@ func TestWithOpts(t *testing.T) {
 
 		t.Setenv("REDIS_URL", s.Addr())
 
-		valkey, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+		valkey, err := NewValkeyClient()
 		if err != nil {
 			t.Fatalf("Expected new valkey client, got %s", err)
 		}
@@ -450,11 +449,11 @@ func TestWithOpts(t *testing.T) {
 
 		t.Setenv("REDIS_URL", s.Addr())
 
-		vk, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+		vk, err := NewValkeyClient()
 		if err != nil {
 			t.Fatalf("Expected new valkey client, got %s", err)
 		}
-		messageStore := NewMessageStore(vk, mock_db.New(t))
+		messageStore := NewMessageStore(mock_db.New(t))
 		messageService := NewMessageService(messageStore)
 
 		ps, err := New(vk, WithMessageService(messageService))
@@ -473,7 +472,7 @@ func TestWithOpts(t *testing.T) {
 
 		t.Setenv("REDIS_URL", s.Addr())
 
-		vk, err := NewValkeyClient(valkey.ClientOption{DisableCache: true})
+		vk, err := NewValkeyClient()
 		if err != nil {
 			t.Fatalf("Expected new valkey client, got %s", err)
 		}

@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
-	"strconv"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
-	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 )
@@ -34,8 +31,6 @@ type ReadUpdate struct {
 	LastSeen int64
 	// LastRead is the same, also when the sender can't know about it.
 	LastRead int64
-	// Changed is whether there were any.
-	Changed bool
 }
 
 type MessageService struct {
@@ -43,42 +38,19 @@ type MessageService struct {
 }
 
 type messageStore struct {
-	cache valkey.Client
-	db    db.DB
+	db db.DB
 	// flights has the convos that are being queried.
 	flights convosFlights
 	// limitInbox is whether convos only have the latest inboxMessages each.
 	limitInbox bool
-	uncached   bool
 }
 
 // inboxMessages is how many messages of each conversation are in a limited inbox.
 // kpoppop gets older ones by itself, unless there are fewer than this.
 const inboxMessages = 50
 
-const (
-	// convosTTL limits how long a changed name or photo isn't there yet, kpoppop
-	// doesn't clear the cache for those.
-	convosTTL = 15 * time.Minute
-
-	// convosLeaseTTL has to be longer than it takes to query convos.
-	convosLeaseTTL = 30 * time.Second
-
-	// cacheTimeout is how long to wait for the cache, everything works without it.
-	cacheTimeout = 500 * time.Millisecond
-)
-
 // ErrNotInConversation is returned when either user isn't in the conversation.
 var ErrNotInConversation = errors.New("sender or recipient isn't in the conversation")
-
-// cacheConvosScript caches convos, unless something changed since they were
-// queried. That removes the lease, see delConvosCache.
-var cacheConvosScript = valkey.NewLuaScript(`
-	if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-	redis.call('DEL', KEYS[2])
-	redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
-	return 1
-`)
 
 // NewMessageService creates a new instance of MessageService.
 func NewMessageService(store MessageStore) MessageService {
@@ -95,26 +67,16 @@ func WithLimitedInbox(limited bool) messageStoreOption {
 	return func(ms *messageStore) { ms.limitInbox = limited }
 }
 
-// WithCache is whether convos are cached, which they are by default. They can't be
-// with several instances: one that can't reach Valkey couldn't clear the cache, and
-// the others wouldn't know that it's old.
-func WithCache(cached bool) messageStoreOption {
-	return func(ms *messageStore) { ms.uncached = !cached }
-}
-
 // NewMessageStore creates a new instance of messageStore.
-func NewMessageStore(cache valkey.Client, db db.DB, opts ...messageStoreOption) *messageStore {
-	ms := &messageStore{
-		cache: cache,
-		db:    db,
-	}
+func NewMessageStore(db db.DB, opts ...messageStoreOption) *messageStore {
+	ms := &messageStore{db: db}
 	for _, opt := range opts {
 		opt(ms)
 	}
 	return ms
 }
 
-// Convos retrieves user's conversations and messages in the cache or the database on a cache miss.
+// Convos retrieves the user's conversations and messages.
 func (ms *messageStore) Convos(ctx context.Context, user_id int32) (*ipc.ContentConversationsResponse, error) {
 	encoded, err := ms.encodedConvos(ctx, user_id)
 	if err != nil {
@@ -127,34 +89,15 @@ func (ms *messageStore) Convos(ctx context.Context, user_id int32) (*ipc.Content
 	return result, nil
 }
 
-// encodedConvos is Convos in wire-format, which is also what is in the cache. It's
-// shared with others that ask for them, and can't be changed.
+// encodedConvos is Convos in wire-format. It's shared with others that ask for them,
+// and can't be changed.
+//
+// Nothing else keeps them: an instance that can't reach Valkey couldn't tell others
+// that what they have is old.
 func (ms *messageStore) encodedConvos(ctx context.Context, userID int32) ([]byte, error) {
 	return ms.flights.do(ctx, userID, func(ctx context.Context) ([]byte, error) {
-		return ms.loadConvos(ctx, userID)
-	})
-}
-
-// loadConvos gets convos in the cache, or else in the database.
-func (ms *messageStore) loadConvos(ctx context.Context, userID int32) ([]byte, error) {
-	if ms.uncached {
 		return ms.queryConvos(ctx, userID)
-	}
-
-	cached, lease := ms.convosInCache(ctx, userID)
-	if cached != nil {
-		return cached, nil
-	}
-
-	encoded, err := ms.queryConvos(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	if lease != "" {
-		ms.convosToCache(ctx, encoded, userID, lease)
-	}
-	return encoded, nil
+	})
 }
 
 // Field numbers of ContentConversationsResponse and Conversation.
@@ -499,7 +442,6 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
 	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&update.LastSeen, &update.LastRead); err != nil {
 		return &ipc.ContentMarkAsReadResponse{}, ReadUpdate{}, err
 	}
-	update.Changed = update.LastRead > 0
 
 	return &ipc.ContentMarkAsReadResponse{
 		Convid: msg.Convid,
@@ -520,72 +462,4 @@ func (ms *messageStore) InConversation(ctx context.Context, convid string, userI
 			WHERE c.convid = $1
 		)`, convid, userID, otherID).Scan(&found)
 	return found, err
-}
-
-// logCacheFailure is a warning, everything works without the cache.
-func logCacheFailure(ctx context.Context, msg string, userID int32, err error) {
-	userLogger(ctx, userID).LogAttrs(ctx, failureLevel(err, slog.LevelWarn), msg, ErrorAttr(err))
-}
-
-// convosInCache retrieves encoded convos in the cache. On a miss it returns nil
-// and the lease to cache them with, which is empty when the cache isn't available.
-func (ms *messageStore) convosInCache(ctx context.Context, userID int32) (cached []byte, lease string) {
-	ctx, cancel := context.WithTimeout(ctx, cacheTimeout)
-	defer cancel()
-
-	results := ms.cache.DoMulti(
-		ctx,
-		ms.cache.B().Get().Key(convosKey(userID)).Build(),
-		// Earlier versions cached convos without it.
-		ms.cache.B().Expire().Key(convosKey(userID)).Seconds(int64(convosTTL.Seconds())).Nx().Build(),
-	)
-	cached, err := results[0].AsBytes()
-	if err == nil && validConvos(cached) {
-		if cached == nil {
-			cached = []byte{} // No conversations, which isn't a miss.
-		}
-		return cached, ""
-	}
-	if err != nil && !valkey.IsValkeyNil(err) {
-		logCacheFailure(ctx, "conversations cache read failed", userID, err)
-		return nil, ""
-	}
-
-	lease = uuid.NewString()
-	err = ms.cache.Do(ctx, ms.cache.B().Set().Key(convosLeaseKey(userID)).Value(lease).Ex(convosLeaseTTL).Build()).Error()
-	if err != nil {
-		logCacheFailure(ctx, "conversations cache lease failed", userID, err)
-		return nil, ""
-	}
-	return nil, lease
-}
-
-// validConvos checks that it's a list of conversations, without decoding them.
-func validConvos(encoded []byte) bool {
-	for len(encoded) > 0 {
-		num, typ, n := protowire.ConsumeTag(encoded)
-		if n < 0 || num != 1 || typ != protowire.BytesType {
-			return false
-		}
-		encoded = encoded[n:]
-		if n = protowire.ConsumeFieldValue(num, typ, encoded); n < 0 {
-			return false
-		}
-		encoded = encoded[n:]
-	}
-	return true
-}
-
-// convosToCache saves encoded convos to the cache for faster retrieval.
-func (ms *messageStore) convosToCache(ctx context.Context, encoded []byte, userID int32, lease string) {
-	ctx, cancel := context.WithTimeout(ctx, cacheTimeout)
-	defer cancel()
-	err := cacheConvosScript.Exec(
-		ctx, ms.cache,
-		[]string{convosKey(userID), convosLeaseKey(userID)},
-		[]string{lease, valkey.BinaryString(encoded), strconv.Itoa(int(convosTTL.Seconds()))},
-	).Error()
-	if err != nil {
-		logCacheFailure(ctx, "conversations cache write failed", userID, err)
-	}
 }

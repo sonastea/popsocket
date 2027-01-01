@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"testing"
 	"time"
@@ -48,10 +49,11 @@ func (ti *testInstances) prepare(t *testing.T) *PopSocket {
 	publisher := ti.client(t)
 	p := &PopSocket{
 		logger: logger, Valkey: publisher, clients: make(map[int32]map[string]client),
-		MessageService: NewMessageService(NewMessageStore(publisher, ti.pool, WithCache(false))),
+		MessageService: NewMessageService(NewMessageStore(ti.pool)),
 		instances:      newInstances(ti.client(t)),
 	}
 	p.instances.handled.reset(0)
+	p.instances.channel = "prepared"
 	return p
 }
 
@@ -63,14 +65,21 @@ func (ti *testInstances) start(t *testing.T) *PopSocket {
 		cancel()
 		p.instances.running.Wait()
 	})
-	subscribers := ti.valkey.PubSubNumSub(instancesChannel)[instancesChannel]
+	before := ti.subscribers()
 	if err := p.joinInstances(t.Context(), ctx); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "it subscribes", func() bool {
-		return ti.valkey.PubSubNumSub(instancesChannel)[instancesChannel] > subscribers
+		return ti.subscribers() > before
 	})
 	return p
+}
+
+func (ti *testInstances) subscribers() (n int) {
+	for _, subscribed := range ti.valkey.PubSubNumSub(ti.valkey.PubSubChannels("")...) {
+		n += subscribed
+	}
+	return n
 }
 
 func (ti *testInstances) connect(t *testing.T, p *PopSocket, userID int32) *Client {
@@ -214,7 +223,7 @@ func TestInstancesWithoutValkey(t *testing.T) {
 		}
 	}
 	eventually(t, "both subscribe again", func() bool {
-		return ti.valkey.PubSubNumSub(instancesChannel)[instancesChannel] == 2
+		return ti.subscribers() == 2
 	})
 	a.handleMessages(t.Context(), sender, textTo(2, convid, "after"))
 	if got := nextMessage(t, recipient).GetContent(); got != "after" {
@@ -457,21 +466,6 @@ func TestUnpublishedEventsAreRefreshed(t *testing.T) {
 	}
 }
 
-// Inboxes aren't cached, another instance couldn't know that one is old.
-func TestInstancesDoNotCacheInboxes(t *testing.T) {
-	ti := newTestInstances(t)
-	p := ti.prepare(t)
-	c := ti.connect(t, p, 1)
-	p.handleMessages(t.Context(), c, textTo(2, "", "hi"))
-	p.conversations(t.Context(), c)
-	if got := inboxOf(t, nextEvent(t, c, ipc.EventType_CONVERSATIONS)); len(got) != 1 {
-		t.Errorf("inbox = %q", got)
-	}
-	if keys := ti.valkey.Keys(); len(keys) != 0 {
-		t.Errorf("cached %v", keys)
-	}
-}
-
 // Others could publish while this one wasn't subscribed, and don't know about it.
 func TestLostSubscriptionRefreshesInboxes(t *testing.T) {
 	ti := newTestInstances(t)
@@ -588,6 +582,7 @@ func TestLastEventsArePublished(t *testing.T) {
 	ti := newTestInstances(t)
 	b := ti.start(t)
 	a := ti.prepare(t)
+	a.instances.channel = b.instances.channel
 	c := ti.connect(t, b, 1)
 	for range 3 * maxPublishedEvents / 2 {
 		a.instances.publish(typingKind, []byte{8, 1}, 9)
@@ -606,5 +601,90 @@ func TestLastEventsArePublished(t *testing.T) {
 	a.publishEvents(ctx)
 	if took := time.Since(start); took > 2*lastPublishTimeout {
 		t.Errorf("stopping took %v", took)
+	}
+}
+
+// Like staging and production, where the ids of messages are the same.
+func TestInstancesWithAnotherDatabaseAreSeparate(t *testing.T) {
+	ti := newTestInstances(t)
+	other := newTestInstances(t)
+	other.valkey = ti.valkey
+	a, same, b := ti.start(t), ti.start(t), other.start(t)
+	if a.instances.channel != same.instances.channel || a.instances.channel == b.instances.channel {
+		t.Errorf("channels are %q, %q and %q", a.instances.channel, same.instances.channel, b.instances.channel)
+	}
+	for _, p := range []*PopSocket{a, b} {
+		c := ti.connect(t, p, 1)
+		p.handleMessages(t.Context(), c, textTo(2, "", "hi"))
+	}
+	stranger, recipient := ti.connect(t, b, 2), ti.connect(t, same, 2)
+	a.handleMessages(t.Context(), ti.connect(t, a, 1), textTo(2, "", "only here"))
+	for nextMessage(t, recipient).GetContent() != "only here" {
+	}
+	time.Sleep(catchUpPeriod + catchUpPeriod/2)
+	for len(stranger.send) > 0 {
+		if data := <-stranger.send; !hasEventField(data) {
+			t.Error("got a message from another database")
+		}
+	}
+}
+
+// Nobody would notice otherwise, messages still arrive.
+func TestInstanceWithAnotherValkeyIsNoticed(t *testing.T) {
+	for name, test := range map[string]struct {
+		prepare func(*testInstances, *PopSocket)
+		age     time.Duration
+		want    int
+	}{
+		"not published": {func(*testInstances, *PopSocket) {}, time.Second, 1},
+		// It can be on its way, which isn't worth a warning.
+		"just saved":          {func(*testInstances, *PopSocket) {}, 0, 0},
+		"valkey doesn't work": {func(ti *testInstances, _ *PopSocket) { ti.valkey.SetError("LOADING") }, time.Second, 0},
+		"something was just wrong": {func(_ *testInstances, p *PopSocket) {
+			p.instances.hadTrouble()
+		}, time.Second, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ti := newTestInstances(t)
+			p := ti.prepare(t)
+			logger, buf := newJSONLogger(slog.LevelInfo)
+			p.logger = logger
+			test.prepare(ti, p)
+			store := p.messageStore.(recentMessageStore)
+			other := saveTestMessage("")
+			for i := range maxMissing + 1 {
+				other.Convid = ""
+				if _, err := p.messageStore.Save(t.Context(), other); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := ti.pool.Exec(t.Context(), `UPDATE "Message" SET "createdAt" = "createdAt" - $2::interval WHERE id = $1`, other.Id, test.age); err != nil {
+					t.Fatal(err)
+				}
+				if got := len(buf.named(t, "messages aren't published by another instance")); i < maxMissing-1 && got != 0 {
+					t.Errorf("warned after %d", i)
+				}
+				if _, err := p.catchUpOnce(t.Context(), store); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := len(buf.events(t)); got != test.want {
+				t.Errorf("logged %d lines, want %d:\n%s", got, test.want, buf)
+			}
+		})
+	}
+}
+
+// Typing isn't sent to others while that doesn't work, so it can't be what finds out.
+func TestPublishingRecoversWithoutMessages(t *testing.T) {
+	ti := newTestInstances(t)
+	p := ti.start(t)
+	p.instances.troubleAt.Store(0)
+	ti.valkey.SetError("LOADING")
+	p.instances.publish(typingKind, []byte{8, 1}, 2)
+	eventually(t, "publishing fails", p.instances.publishingFails.Load)
+	ti.valkey.SetError("")
+	eventually(t, "it works again", func() bool { return !p.instances.publishingFails.Load() })
+	if p.instances.troubleAt.Load() == 0 {
+		t.Error("another instance would be blamed for what was missed")
 	}
 }

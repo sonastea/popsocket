@@ -507,29 +507,6 @@ func TestMessagesAreNotLogged(t *testing.T) {
 	}
 }
 
-// The stores don't know the connection, they get it from the context.
-func TestCacheFailureHasConnection(t *testing.T) {
-	server, cache := newTestCache(t)
-	server.Close()
-	database := mock_db.New(t)
-	database.SendBatchFunc = func(context.Context, *pgx.Batch) pgx.BatchResults { return &fakeBatch{} }
-	shared := captureLogger(t, slog.LevelInfo)
-	p := &PopSocket{Valkey: cache, MessageService: NewMessageService(NewMessageStore(cache, database))}
-	c := &Client{UserID: 1, connID: "conn", send: make(chan []byte, 1)}
-	p.conversations(withLogger(t.Context(), p.clientLogger(c)), c)
-	p.conversations(t.Context(), c)
-	events := shared.named(t, "conversations cache read failed")
-	if len(events) != 2 || len(shared.events(t)) != 2 {
-		t.Fatalf("logged %s", shared)
-	}
-	if events[0]["level"] != "WARN" || events[0][userIDKey] != "1" || events[0][connIDKey] != "conn" {
-		t.Errorf("logged %v", events[0])
-	}
-	if events[1][userIDKey] != "1" {
-		t.Errorf("without a connection it logged %v", events[1])
-	}
-}
-
 func TestRejectedHandshakeIsNotAnError(t *testing.T) {
 	logger, buf := newJSONLogger(slog.LevelInfo)
 	p := &PopSocket{logger: logger, limits: newLimits()}

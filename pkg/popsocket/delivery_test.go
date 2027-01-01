@@ -8,10 +8,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/alicebob/miniredis/v2"
 	"github.com/coder/websocket"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
-	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -163,28 +161,6 @@ func TestMessageInInboxIsNotDeliveredAgain(t *testing.T) {
 	}
 	if shown != 1 {
 		t.Fatalf("the message is shown %d times", shown)
-	}
-}
-
-func TestCacheIsClearedAfterOutage(t *testing.T) {
-	mr := miniredis.RunT(t)
-	cache, err := valkey.NewClient(valkey.ClientOption{InitAddress: []string{mr.Addr()}, DisableCache: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cache.Close()
-	logger, _ := newTestLogger()
-	p := &PopSocket{logger: logger, Valkey: cache, MessageService: NewMessageService(&stubMessageStore{}), clients: map[int32]map[string]client{}}
-	_ = mr.Set(convosKey(2), "inbox without the message")
-	mr.SetError("LOADING")
-	c := newClient(t.Context(), "conn", nil)
-	c.UserID = 1
-	p.handleMessages(t.Context(), c, toWireFormat(textMessage(2, "hi")))
-	mr.SetError("")
-	for deadline := time.Now().Add(5 * time.Second); mr.Exists(convosKey(2)); time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("inbox without the message is still cached")
-		}
 	}
 }
 

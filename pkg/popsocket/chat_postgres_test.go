@@ -22,7 +22,7 @@ func newChatPostgres(t *testing.T) (*PopSocket, func(int32) *Client) {
 	logger, _ := newTestLogger()
 	p := &PopSocket{
 		logger: logger, Valkey: cache, clients: make(map[int32]map[string]client),
-		MessageService: NewMessageService(NewMessageStore(cache, pool)),
+		MessageService: NewMessageService(NewMessageStore(pool)),
 	}
 	conns := 0
 	return p, func(id int32) *Client {
@@ -154,7 +154,7 @@ func TestFirstMessageWaitsForConversationBeingStarted(t *testing.T) {
 	msg.From, msg.To = 2, 1
 	done := make(chan error, 1)
 	go func() {
-		_, err := NewMessageStore(nil, pool).Save(t.Context(), msg)
+		_, err := NewMessageStore(pool).Save(t.Context(), msg)
 		done <- err
 	}()
 	select {
@@ -178,7 +178,7 @@ func TestFirstMessageIsNotSentToAGroup(t *testing.T) {
 		INSERT INTO "_ConversationToUser" VALUES (42, 1), (42, 2), (42, 3), (43, 1)`); err != nil {
 		t.Fatal(err)
 	}
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	msg := saveTestMessage("")
 	if _, err := store.Save(t.Context(), msg); err != nil || msg.Convid == testConvid("group") || msg.Convid == testConvid("notes") {
 		t.Errorf("Save used conversation %q, %v, want one of the two of them", msg.Convid, err)
@@ -251,9 +251,6 @@ func TestMessageWithoutContentIsRejected(t *testing.T) {
 	logger, buf := newJSONLogger(slog.LevelInfo)
 	p.logger = logger
 	a, b := connect(1), connect(2)
-	if err := p.Valkey.Do(t.Context(), p.Valkey.B().Set().Key(convosKey(2)).Value("").Build()).Error(); err != nil {
-		t.Fatal(err)
-	}
 	p.handleMessages(t.Context(), a, toWireFormat(&ipc.Message{To: 2}))
 	if len(a.send) != 0 || len(b.send) != 0 {
 		t.Error("it was delivered")
@@ -261,8 +258,5 @@ func TestMessageWithoutContentIsRejected(t *testing.T) {
 	events := buf.named(t, "message rejected")
 	if len(events) != 1 || events[0]["error.type"] != errInvalidValue || len(buf.events(t)) != 1 {
 		t.Errorf("logged %s, want only that it's invalid", buf)
-	}
-	if n, err := p.Valkey.Do(t.Context(), p.Valkey.B().Exists().Key(convosKey(2)).Build()).AsInt64(); err != nil || n != 1 {
-		t.Errorf("the cache of the recipient was cleared: %v", err)
 	}
 }

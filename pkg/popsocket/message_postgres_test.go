@@ -209,7 +209,7 @@ func TestMessageStoreSavePostgres(t *testing.T) {
 					msg.To, msg.FromSelf = msg.From, true
 					members = 1
 				}
-				store := NewMessageStore(nil, pool)
+				store := NewMessageStore(pool)
 				for i := range 2 {
 					counts.reset()
 					saved, err := store.Save(t.Context(), msg)
@@ -241,7 +241,7 @@ func TestMessageStoreSavePostgres(t *testing.T) {
 
 func TestMessageStoreSavePostgresConcurrent(t *testing.T) {
 	pool, counts := newSavePostgres(t)
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	const writers = 16
 	start := make(chan struct{})
 	errors := make(chan error, writers)
@@ -294,7 +294,7 @@ func testSaveUncommittedConflict(t *testing.T, creatorCommits bool) {
 	counts.reset()
 	result := make(chan error, 1)
 	go func() {
-		_, err := NewMessageStore(nil, pool).Save(ctx, saveTestMessage(testConvid("shared")))
+		_, err := NewMessageStore(pool).Save(ctx, saveTestMessage(testConvid("shared")))
 		result <- err
 	}()
 	// Observe PostgreSQL's lock wait before ending the competing transaction.
@@ -397,7 +397,7 @@ func TestMessageStoreSavePostgresRollback(t *testing.T) {
 				conversations = 1
 			}
 			counts.reset()
-			saved, err := NewMessageStore(nil, pool).Save(t.Context(), msg)
+			saved, err := NewMessageStore(pool).Save(t.Context(), msg)
 			var pgErr *pgconn.PgError
 			if saved != nil || !errors.As(err, &pgErr) || pgErr.Code != tc.code {
 				t.Fatalf("Save = %v, %v; want PostgreSQL error %s", saved, err, tc.code)
@@ -416,7 +416,7 @@ func TestMessageStoreSavePostgresSenderFallback(t *testing.T) {
 	msg := saveTestMessage(testConvid("conversation"))
 	msg.From, msg.To = 2, 1
 	counts.reset()
-	saved, err := NewMessageStore(nil, pool).Save(t.Context(), msg)
+	saved, err := NewMessageStore(pool).Save(t.Context(), msg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -436,7 +436,7 @@ func TestMessageStoreSavePostgresMissingSender(t *testing.T) {
 		t.Fatal(err)
 	}
 	counts.reset()
-	saved, err := NewMessageStore(nil, pool).Save(t.Context(), saveTestMessage(testConvid("conversation")))
+	saved, err := NewMessageStore(pool).Save(t.Context(), saveTestMessage(testConvid("conversation")))
 	if err != nil || saved.FromUser != nil || saved.FromPhoto != nil {
 		t.Fatalf("Save = %v, %v; want it without a name", saved, err)
 	}
@@ -449,7 +449,7 @@ func TestMessageStoreSavePostgresOnlyInOwnConversations(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `INSERT INTO "User" VALUES (3, 'stranger', NULL, NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	if _, err := store.Save(t.Context(), saveTestMessage(testConvid("conversation"))); err != nil {
 		t.Fatal(err)
 	}
@@ -480,7 +480,7 @@ func TestMessageStoreSavePostgresDoesNotDeadlock(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT test_convid('c' || i) FROM generate_series(0, 199) i`); err != nil {
 		t.Fatal(err)
 	}
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	for i := range 200 {
 		var wg sync.WaitGroup
 		for _, from := range []int32{1, 2} {
@@ -499,7 +499,7 @@ func TestMessageStoreSavePostgresDoesNotDeadlock(t *testing.T) {
 // Whoever is added to a conversation can read everything in it.
 func TestMessageStoreSavePostgresKeepsNotesPrivate(t *testing.T) {
 	pool, _ := newSavePostgres(t)
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	note := saveTestMessage("")
 	note.To, note.FromSelf = 1, true
 	if _, err := store.Save(t.Context(), note); err != nil {
@@ -531,7 +531,7 @@ func TestMessageStoreSavePostgresCompetingRecipients(t *testing.T) {
 	if _, err := pool.Exec(t.Context(), `INSERT INTO "Conversation" (convid) SELECT test_convid('c' || i) FROM generate_series(1, $1::int) i`, conversations); err != nil {
 		t.Fatal(err)
 	}
-	store := NewMessageStore(nil, pool)
+	store := NewMessageStore(pool)
 	for i := range conversations {
 		errs := make(chan error, 2)
 		for _, to := range []int32{2, 3} {
@@ -562,7 +562,7 @@ func TestMessageStoreSavePostgresFirstMessage(t *testing.T) {
 	for _, self := range []bool{false, true} {
 		t.Run(fmt.Sprintf("self=%t", self), func(t *testing.T) {
 			pool, counts := newSavePostgres(t)
-			store := NewMessageStore(nil, pool)
+			store := NewMessageStore(pool)
 			first := func(content string) *ipc.Message {
 				msg := saveTestMessage("")
 				msg.Content = &content
