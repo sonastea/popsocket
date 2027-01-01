@@ -3,10 +3,13 @@ package popsocket
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/sonastea/popsocket/pkg/testutil"
 )
@@ -212,4 +215,64 @@ func TestValidateCookie(t *testing.T) {
 			t.Errorf("Expected status Unauthorized, got %v", rr.Code)
 		}
 	})
+}
+
+// The queries of a handshake have one timeout together, which isn't there anymore
+// for the connection.
+func TestHandshakeDoesNotWaitForeverForTheDatabase(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/popsocket_test")
+	t.Setenv("SESSION_SECRET_KEY", "test-secret")
+	secret, err := testutil.SetRandomTestSecretKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookie, err := testutil.CreateSignedCookie("sid", secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	discordID := "9"
+	for name, tt := range map[string]struct {
+		each time.Duration
+		want int
+	}{
+		"fast":          {time.Second, http.StatusOK},
+		"slow together": {2 * time.Second, http.StatusUnauthorized},
+		"stuck":         {time.Hour, http.StatusUnauthorized},
+	} {
+		t.Run(name, func(t *testing.T) {
+			captureLogger(t, slog.LevelInfo)
+			synctest.Test(t, func(t *testing.T) {
+				query := func(ctx context.Context) error {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-time.After(tt.each):
+						return nil
+					}
+				}
+				sm := NewSessionMiddleware(&MockSessionStore{
+					FindFunc: func(ctx context.Context, _ string) (Session, error) {
+						return Session{Data: SessionData{Passport: Passport{User: User{DiscordID: &discordID}}}}, query(ctx)
+					},
+					UserFromDiscordIDFunc: func(ctx context.Context, _ string) (int32, error) { return 7, query(ctx) },
+					IsValidFunc:           func(ctx context.Context, _ string, _ int32) (bool, error) { return true, query(ctx) },
+				})
+				r := httptest.NewRequest(http.MethodGet, "/", nil)
+				r.AddCookie(&http.Cookie{Name: "connect.sid", Value: cookie})
+				w := httptest.NewRecorder()
+				start := time.Now()
+				sm.ValidateCookie(func(_ http.ResponseWriter, r *http.Request) {
+					if _, ok := r.Context().Deadline(); ok || r.Context().Value(USER_ID_KEY) != int32(7) {
+						t.Error("the connection has the timeout of the queries, or not the user")
+					}
+				})(w, r)
+				if w.Code != tt.want {
+					t.Errorf("status %d, want %d", w.Code, tt.want)
+				}
+				if took := time.Since(start); took > handshakeTimeout {
+					t.Errorf("took %v, want at most %v", took, handshakeTimeout)
+				}
+			})
+		})
+	}
 }

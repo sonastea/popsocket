@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
@@ -202,6 +203,37 @@ func TestRunDatabaseErrors(t *testing.T) {
 			if !errors.Is(err, tt.wantErr) || !strings.Contains(err.Error(), tt.wantMessage) {
 				t.Fatalf("Expected %s wrapping %v, got %v", tt.wantMessage, tt.wantErr, err)
 			}
+		})
+	}
+}
+
+// A migration can have a table locked for as long as it takes.
+func TestRunDoesNotWaitForeverForTheDatabase(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgresql://localhost:5432/popsocket_test")
+	t.Setenv("SESSION_SECRET_KEY", "test-secret")
+	wait := func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Hour):
+			return errors.New("waited for an hour")
+		}
+	}
+	for name, ping := range map[string]func(context.Context) error{
+		"connection": wait,
+		"schema":     func(context.Context) error { return nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				database := mock_db.New(t)
+				database.PingFunc = ping
+				database.ExecFunc = func(ctx context.Context, _ string, _ ...any) (pgconn.CommandTag, error) {
+					return pgconn.CommandTag{}, wait(ctx)
+				}
+				if err := Run(t.Context(), nil, WithDB(database)); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("Run = %v, want a timeout", err)
+				}
+			})
 		})
 	}
 }

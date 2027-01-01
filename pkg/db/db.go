@@ -5,11 +5,25 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	// connectTimeout is instead of the 2 minutes of pgxpool.
+	connectTimeout = 5 * time.Second
+
+	// statementTimeout is longer than any query is waited for. PostgreSQL stops those
+	// that it wasn't told to cancel, for example because the connection broke.
+	statementTimeout = 15 * time.Second
+
+	// lockTimeout is shorter than saving a message is waited for. The error then says
+	// that it's because of a lock, and the connection can still be used.
+	lockTimeout = 4 * time.Second
 )
 
 // DB abstracts the database operations used by PopSocket's stores.
@@ -35,7 +49,8 @@ func IsForeignKeyViolation(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Code == "23503"
 }
 
-// NewPostgres creates a DB backed by a pgx connection pool.
+// NewPostgres creates a DB backed by a pgx connection pool. Timeouts that are in the
+// connection string are used instead of the default ones.
 func NewPostgres(ctx context.Context, connString string) (DB, error) {
 	config, err := pgxpool.ParseConfig(connString)
 	if err != nil {
@@ -44,6 +59,17 @@ func NewPostgres(ctx context.Context, connString string) (DB, error) {
 	// Idle connections are pinged before they're used. Without a timeout, one
 	// that silently broke holds up the request.
 	config.PingTimeout = 2 * time.Second
+	if config.ConnConfig.ConnectTimeout == 0 {
+		config.ConnConfig.ConnectTimeout = connectTimeout
+	}
+	for name, timeout := range map[string]time.Duration{
+		"statement_timeout": statementTimeout,
+		"lock_timeout":      lockTimeout,
+	} {
+		if _, ok := config.ConnConfig.RuntimeParams[name]; !ok {
+			config.ConnConfig.RuntimeParams[name] = strconv.FormatInt(timeout.Milliseconds(), 10)
+		}
+	}
 
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {

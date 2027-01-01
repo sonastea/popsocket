@@ -11,6 +11,10 @@ import (
 	"github.com/sonastea/popsocket/pkg/util"
 )
 
+// handshakeTimeout is how long all queries before a connection can take together.
+// The timeouts of the HTTP server don't stop them.
+const handshakeTimeout = 5 * time.Second
+
 type contextKey string
 
 const (
@@ -60,14 +64,17 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		}
 
 		ctx := r.Context()
-		session, err := sm.sessionStore.Find(ctx, sid)
+		// Only for the queries, and not for what comes after them.
+		queryCtx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+		defer cancel()
+		session, err := sm.sessionStore.Find(queryCtx, sid)
 		if err != nil {
 			logSessionFailure(ctx, "session lookup failed", err)
 			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
 			return
 		}
 
-		ctx = sm.bindToContext(ctx, session, sid)
+		ctx = sm.bindToContext(ctx, queryCtx, session, sid)
 		userID, ok := ctx.Value(USER_ID_KEY).(int32)
 		if !ok {
 			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
@@ -75,7 +82,7 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		}
 
 		// Rejects banned users, their session can still exist.
-		if valid, err := sm.sessionStore.IsValid(ctx, sid, userID); err != nil || !valid {
+		if valid, err := sm.sessionStore.IsValid(queryCtx, sid, userID); err != nil || !valid {
 			if err != nil {
 				logSessionFailure(ctx, "session validation failed", err, userIDAttr(userID))
 			}
@@ -102,13 +109,13 @@ func tooManyRequests(w http.ResponseWriter) {
 }
 
 // bindToContext adds the client's session data and sid
-// (session id in database) to the request context.
-func (sm *SessionMiddleware) bindToContext(ctx context.Context, session Session, sid string) context.Context {
+// (session id in database) to the request context. Queries use queryCtx.
+func (sm *SessionMiddleware) bindToContext(ctx, queryCtx context.Context, session Session, sid string) context.Context {
 	if session.Data.Passport.User.ID != 0 {
 		ctx = context.WithValue(ctx, USER_ID_KEY, session.Data.Passport.User.ID)
 	} else if session.Data.Passport.User.DiscordID != nil {
 		discordID := *session.Data.Passport.User.DiscordID
-		userID, err := sm.sessionStore.UserFromDiscordID(ctx, discordID)
+		userID, err := sm.sessionStore.UserFromDiscordID(queryCtx, discordID)
 		if err == nil {
 			ctx = context.WithValue(ctx, USER_ID_KEY, userID)
 			ctx = context.WithValue(ctx, DISCORD_ID_KEY, discordID)

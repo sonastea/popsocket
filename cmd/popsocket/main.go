@@ -8,12 +8,17 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 
 	"github.com/sonastea/popsocket/pkg/config"
 	"github.com/sonastea/popsocket/pkg/db"
 	"github.com/sonastea/popsocket/pkg/popsocket"
 	"github.com/valkey-io/valkey-go"
 )
+
+// startupTimeout is how long checking the database can take. Without one, a
+// migration that has a table locked would hold up starting without any error.
+const startupTimeout = 10 * time.Second
 
 type runOption func(*runConfig)
 
@@ -58,10 +63,7 @@ func Run(ctx context.Context, valkey valkey.Client, opts ...runOption) error {
 	}
 	database := rc.db
 
-	if err := database.Ping(ctx); err != nil {
-		return fmt.Errorf("failed to connect to database: %w", err)
-	}
-	if err := validateDatabaseSchema(ctx, database); err != nil {
+	if err := checkDatabase(ctx, database); err != nil {
 		return err
 	}
 
@@ -130,6 +132,16 @@ func loadLimitInbox() (bool, error) {
 		return false, fmt.Errorf("LIMIT_INBOX has to be true or false: %w", err)
 	}
 	return limited, nil
+}
+
+// checkDatabase reports whether the database is there, and has what is needed.
+func checkDatabase(ctx context.Context, database db.DB) error {
+	ctx, cancel := context.WithTimeout(ctx, startupTimeout)
+	defer cancel()
+	if err := database.Ping(ctx); err != nil {
+		return fmt.Errorf("failed to connect to database: %w", err)
+	}
+	return validateDatabaseSchema(ctx, database)
 }
 
 // validateDatabaseSchema checks the columns used by the bundled stores.
