@@ -22,11 +22,18 @@ import (
 type MessageStore interface {
 	Convos(ctx context.Context, user_id int32) (*ipc.ContentConversationsResponse, error)
 	Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error)
-	// UpdateAsRead also returns the id of the latest message that wasn't read yet,
-	// or 0 when there is none that the sender can know about.
-	UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error)
+	UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, ReadUpdate, error)
 	// InConversation reports whether both users are in the conversation.
 	InConversation(ctx context.Context, convid string, userID, otherID int32) (bool, error)
+}
+
+// ReadUpdate is what marking messages as read did.
+type ReadUpdate struct {
+	// LastSeen is the id of the latest message that wasn't read yet, or 0 when there
+	// is none that the sender can know about.
+	LastSeen int64
+	// Changed is whether there were any, also when the sender can't know about it.
+	Changed bool
 }
 
 type MessageService struct {
@@ -425,7 +432,7 @@ func (ms *messageStore) startConversation(ctx context.Context, msg *ipc.Message)
 }
 
 // UpdateAsRead updates the message's read status in the `ContentMarkAsRead` as read in the database.
-func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error) {
+func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, ReadUpdate, error) {
 	// It's updated either way, also when the rest doesn't use it.
 	query := `
     WITH updated AS (
@@ -434,14 +441,17 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
       WHERE "convId" = $1 AND "recipientId" = $2 AND "userId" = $3 AND read = false
       RETURNING id
     )
-    SELECT coalesce(max(id), 0)
+    SELECT
+      coalesce(max(id) FILTER (
+        WHERE NOT EXISTS (SELECT FROM "User" WHERE id IN ($2, $3) AND NOT "showSeen")
+      ), 0),
+      count(*) > 0
     FROM updated
-    WHERE NOT EXISTS (SELECT FROM "User" WHERE id IN ($2, $3) AND NOT "showSeen")
   `
 
-	var lastSeen int64
-	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&lastSeen); err != nil {
-		return &ipc.ContentMarkAsReadResponse{}, 0, err
+	var update ReadUpdate
+	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&update.LastSeen, &update.Changed); err != nil {
+		return &ipc.ContentMarkAsReadResponse{}, ReadUpdate{}, err
 	}
 
 	return &ipc.ContentMarkAsReadResponse{
@@ -449,7 +459,7 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
 		Unread: 0,
 		To:     msg.To,
 		Read:   true,
-	}, lastSeen, nil
+	}, update, nil
 }
 
 // InConversation reports whether both users are in the conversation.

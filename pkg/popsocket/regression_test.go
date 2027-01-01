@@ -39,9 +39,9 @@ func (s *funcStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, e
 	return s.save(ctx, msg)
 }
 
-func (s *funcStore) UpdateAsRead(ctx context.Context, _ *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error) {
+func (s *funcStore) UpdateAsRead(ctx context.Context, _ *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, ReadUpdate, error) {
 	result, err := s.read(ctx)
-	return result, 0, err
+	return result, ReadUpdate{Changed: err == nil}, err
 }
 
 func (s *funcStore) encodedConvos(context.Context, int32) ([]byte, error) { return s.encode() }

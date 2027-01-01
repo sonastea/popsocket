@@ -93,15 +93,17 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 	m, err := p.messageStore.Save(saveCtx, parsed.Message)
+	// Nothing changed when it was rejected. The recipient can be anyone, who would
+	// have to get their convos from the database again.
+	if errorType := saveRejection(err); errorType != "" {
+		p.logRejected(ctx, client, errorType)
+		return
+	}
 	// Every message makes the cached convos of both users stale, not only the
 	// first one. After saving, so that they can't be cached again without it.
 	// Also after an error, it can still have been saved.
 	p.delConvosCache(ctx, parsed.Message.To, parsed.Message.From)
 	if err != nil {
-		if errorType := saveRejection(err); errorType != "" {
-			p.logRejected(ctx, client, errorType)
-			return
-		}
 		p.clientLogger(client).LogAttrs(ctx, slog.LevelError, "message save failed", ErrorAttr(err))
 		return
 	}
@@ -428,12 +430,16 @@ func (p *PopSocket) clearConvosLater(userID int32) {
 }
 
 // read handles the logic of marking a message as read by calling to
-// messageStore.UpdateAsRead and invalidating any cache in case of stale convos.
+// messageStore.UpdateAsRead and invalidating the cache of stale convos.
 func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkAsRead) {
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
-	result, lastSeen, err := p.messageStore.UpdateAsRead(readCtx, m)
-	p.delConvosCache(ctx, m.To, m.From)
+	result, update, err := p.messageStore.UpdateAsRead(readCtx, m)
+	// Only when something changed, or can have: anyone can be in the request, who
+	// would have to get their convos from the database again.
+	if update.Changed || err != nil && !isInvalidValue(err) {
+		p.delConvosCache(ctx, m.To, m.From)
+	}
 	if err != nil {
 		level := slog.LevelError
 		if isInvalidValue(err) {
@@ -462,13 +468,13 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 
 	// Anyone can be in the request, but only who wrote these messages has any that
 	// were updated. Notes to yourself are never seen by somebody else.
-	if lastSeen == 0 || m.From == client.ID() {
+	if update.LastSeen == 0 || m.From == client.ID() {
 		return
 	}
 	seen := p.toWireFormat(ctx, client, &ipc.EventMessage{
 		Event: ipc.EventType_SEEN,
 		Content: &ipc.EventMessage_Seen{
-			Seen: &ipc.ContentSeen{Convid: m.Convid, By: client.ID(), LastId: lastSeen},
+			Seen: &ipc.ContentSeen{Convid: m.Convid, By: client.ID(), LastId: update.LastSeen},
 		},
 	})
 	p.delivered(m.From).Add(1)

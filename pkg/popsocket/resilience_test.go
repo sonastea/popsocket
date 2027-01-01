@@ -31,8 +31,8 @@ func (*stubMessageStore) Save(_ context.Context, msg *ipc.Message) (*ipc.Message
 	return msg, nil
 }
 
-func (*stubMessageStore) UpdateAsRead(_ context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, int64, error) {
-	return &ipc.ContentMarkAsReadResponse{Convid: msg.Convid, To: msg.To, Read: true}, 0, nil
+func (*stubMessageStore) UpdateAsRead(_ context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, ReadUpdate, error) {
+	return &ipc.ContentMarkAsReadResponse{Convid: msg.Convid, To: msg.To, Read: true}, ReadUpdate{}, nil
 }
 
 func (*stubMessageStore) InConversation(context.Context, string, int32, int32) (bool, error) {
