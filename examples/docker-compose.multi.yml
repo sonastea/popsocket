@@ -1,10 +1,8 @@
-# Several instances behind a load balancer, in addition to docker-compose.yml:
-#   docker compose -f docker-compose.yml -f docker-compose.multi.yml up -d
+# One way to run several instances, behind HAProxy. From the root of the repository:
+#   docker compose -f docker-compose.yml -f examples/docker-compose.multi.yml up -d
 # See docs/instances.md.
 services:
   popsocket:
-    environment:
-      - MULTI_INSTANCE=true
     deploy:
       replicas: ${POPSOCKET_INSTANCES:-2}
 
@@ -15,7 +13,8 @@ services:
     expose:
       - "8081"
     volumes:
-      - ./haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+      # From where docker-compose.yml is
+      - ./examples/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
     depends_on:
       - popsocket
     restart: unless-stopped

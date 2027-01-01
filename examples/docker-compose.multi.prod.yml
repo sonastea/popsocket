@@ -1,5 +1,5 @@
 # Only for the kpoppop server, instead of docker-compose.prod.yml:
-#   docker compose -f docker-compose.yml -f docker-compose.multi.yml -f docker-compose.multi.prod.yml config
+#   docker compose -f docker-compose.yml -f examples/docker-compose.multi.yml -f examples/docker-compose.multi.prod.yml config
 services:
   popsocket-lb:
     networks:

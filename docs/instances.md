@@ -1,37 +1,46 @@
 # Several instances
 
-One instance of popsocket is enough for a long time. Use a larger server first: that
-doesn't need any changes, and the connection pool grows with the number of CPUs unless
-`pool_max_conns` in `DATABASE_URL` sets it. Several instances are for when that isn't
-enough, or to not disconnect everyone at once when one stops.
+Any number of instances of popsocket work together, without a setting. They don't know
+about each other or how many there are: those with the same PostgreSQL and the same
+Valkey are a group. Instances can start and stop at any time.
 
-Every instance needs `MULTI_INSTANCE=true`. Without it each of them thinks that it's the
-only one, and people on different instances don't get messages from each other until
-their inbox loads again.
+They all need the same:
 
-## With Docker
+- `DATABASE_URL`, the database of kpoppop. popsocket doesn't add anything to its schema
+- `REDIS_URL`
+- `SESSION_SECRET_KEY`
 
-`docker-compose.multi.yml` starts two instances behind HAProxy, or as many as
-`POPSOCKET_INSTANCES` says (up to 10, see `haproxy.cfg`):
+And something that sends people to any of them. It has to forward websockets with their
+`Origin` and `Cookie`, keep quiet connections open for more than a minute, and check
+`/healthz`. It doesn't matter which instance somebody is sent to, also when they connect
+again.
 
-    docker compose -f docker-compose.yml -f docker-compose.multi.yml up -d --build
+One instance is enough for a long time. A larger server doesn't need any changes, and the
+connection pool grows with the number of CPUs unless `pool_max_conns` in `DATABASE_URL`
+sets it. Several instances are for when that isn't enough, or to not disconnect everyone
+at once when one stops.
 
-Then send everything to `popsocket-lb:8081` instead of `popsocket:8081`.
+## Example with Docker
 
-On the kpoppop server, use `docker-compose.multi.prod.yml` instead of
-`docker-compose.prod.yml`, and change the address in the settings of cloudflared:
+`examples/docker-compose.multi.yml` starts two instances behind HAProxy, or as many as
+`POPSOCKET_INSTANCES` says (up to 10, see `examples/haproxy.cfg`). Everything then has to
+go to `popsocket-lb:8081` instead of `popsocket:8081`.
 
-    docker compose -f docker-compose.yml -f docker-compose.multi.yml -f docker-compose.multi.prod.yml up -d --build
+    docker compose -f docker-compose.yml -f examples/docker-compose.multi.yml up -d --build
 
-Any other load balancer works too. It has to forward websockets with their `Origin` and
-`Cookie`, keep quiet connections open for more than a minute, and check `/healthz`. It
-doesn't matter which instance somebody is sent to, also when they connect again.
-
-Stop the instance without `MULTI_INSTANCE` before starting those that have it. When
-going back to one, remove the `convos:*` keys in Valkey or wait 15 minutes: those inboxes
-can be from before.
+On the kpoppop server, use `examples/docker-compose.multi.prod.yml` too, instead of
+`docker-compose.prod.yml`, and change the address in the settings of cloudflared.
 
 Docker restarts all instances at once. To keep one running, restart them one by one.
+
+Docker isn't needed. These are only examples: any load balancer works, and so do instances
+on different servers.
+
+## Coming from a version before this
+
+Those cached inboxes in Valkey, and don't tell others about messages. Stop it before
+starting this one, which `docker compose up` does by itself. When going back to it, remove
+the `convos:*` keys in Valkey: inboxes in there can be from before.
 
 ## How it works
 
@@ -39,7 +48,7 @@ PostgreSQL has every message, and is what counts. Valkey only makes it fast.
 
 - **Pub/sub** (`instances.go`): what an instance delivers is also published on a channel
   in Valkey, and the others deliver it to their own connections right away. Nothing waits
-  for that.
+  for that, and nothing is stored in Valkey.
 - **Catching up** (`catchup.go`): every second, each instance looks in PostgreSQL for
   messages that it didn't deliver yet. It always does, because it can't tell that another
   instance failed to publish.
@@ -48,8 +57,15 @@ PostgreSQL has every message, and is what counts. Valkey only makes it fast.
   does anyone who was in an event that couldn't be published. It's one user at a time,
   about 45 per second. kpoppop keeps the open conversation.
 
-Inboxes aren't cached. An instance that can't reach Valkey couldn't clear the cache, and
-the others would show old ones.
+Inboxes always come from PostgreSQL. With a cache, an instance that can't reach Valkey
+couldn't clear it, and the others would show old ones.
+
+### Who is in the group?
+
+The name of the channel has the id of the PostgreSQL cluster, the database and the schema.
+Staging and production can use the same Valkey, as long as their databases were created
+separately. An exact copy of the files of a database has the same id: never use one with
+the same Valkey.
 
 ### When is every message handled?
 
@@ -82,7 +98,13 @@ keeps it there until its inbox loads again. Sorting in kpoppop would solve both.
 | PostgreSQL | Nothing can be sent or loaded, like with one instance |
 | PostgreSQL, for one instance | Nobody new is sent to it. Who is already connected can't send, and gets what they missed when it's back |
 
-Valkey isn't part of `/healthz`, everything works without it. The logs have
+`messages aren't published by another instance` is logged when that's what it looks like
+three times in a minute, and nothing was wrong here in the minute before. Another instance
+then can't reach Valkey, or has another `REDIS_URL`. Messages still arrive, up to a second
+later, but what was read can be wrong until the inbox loads again. So with another
+`REDIS_URL`, don't leave it like that.
+
+Valkey isn't part of `/healthz`, messages also arrive without it. The logs have
 `publishing to other instances failed`, and `recovered` with how long it took. Every
 line has the instance in `service.instance.id`.
 
