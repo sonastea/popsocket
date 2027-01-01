@@ -1,0 +1,9 @@
+# Only what git ignores too. Without a file that it knows, the version in the build
+# says that it was modified.
+.env
+.envrc
+/popsocket
+/tmp
+*.db
+*.out
+*.test

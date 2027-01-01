@@ -18,6 +18,9 @@ WORKDIR /app
 
 COPY --from=builder /app/popsocket .
 
+# It doesn't write any files, and the port doesn't need more than this.
+USER nobody
+
 EXPOSE 8081
 
 CMD ["./popsocket"]
