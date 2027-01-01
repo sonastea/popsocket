@@ -37,23 +37,15 @@ func (s *busyStore) Convos(context.Context, int32) (*ipc.ContentConversationsRes
 }
 
 func TestLastInboxHasEverythingDelivered(t *testing.T) {
-	logger, _ := newTestLogger()
-	store := &busyStore{}
-	p := &PopSocket{logger: logger, MessageService: NewMessageService(store), clients: map[int32]map[string]client{}}
-	c := newClient(t.Context(), "conn", nil)
-	c.UserID = 1
-	p.clients[1] = map[string]client{"conn": c}
-	store.after = func(n int) {
-		if n > 3 {
-			return
-		}
-		m := textMessage(1, strconv.Itoa(n))
-		m.From = 2
-		store.mu.Lock()
-		store.saved = append(store.saved, m)
-		store.mu.Unlock()
-		p.processRegularMessage(toWireFormat(m), m)
+	for _, busy := range []int{0, 3, 15} {
+		t.Run(strconv.Itoa(busy), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) { testLastInboxHasEverythingDelivered(t, busy) })
+		})
 	}
+}
+
+func testLastInboxHasEverythingDelivered(t *testing.T, busy int) {
+	p, c, store := newBusyClient(t, busy)
 	p.conversations(t.Context(), c)
 	// What kpoppop shows: an inbox replaces everything, a message is added.
 	shown := map[string]int{}
@@ -71,9 +63,66 @@ func TestLastInboxHasEverythingDelivered(t *testing.T) {
 		_ = proto.Unmarshal(data, &m)
 		shown[m.GetContent()]++
 	}
-	if len(shown) != 3 {
-		t.Fatalf("shown = %v, want 3 messages", shown)
+	if len(shown) != busy || c.closing.Load() != nil {
+		t.Fatalf("shown = %v, want %d messages", shown, busy)
 	}
+	if store.reads != busy+1 {
+		t.Errorf("read %d times, want %d", store.reads, busy+1)
+	}
+}
+
+// One that is known to be incomplete would hide the latest messages. The client
+// asks again after reconnecting.
+func TestIncompleteInboxIsNeverSent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, c, _ := newBusyClient(t, 1<<30)
+		// It would be disconnected for not reading otherwise.
+		inboxes := 0
+		go func() {
+			for data := range c.send {
+				if hasEventField(data) {
+					inboxes++
+				}
+			}
+		}()
+		start := time.Now()
+		p.conversations(t.Context(), c)
+		if took := time.Since(start); took != queryTimeout {
+			t.Errorf("gave up after %v, want %v", took, queryTimeout)
+		}
+		close(c.send)
+		synctest.Wait()
+		if inboxes != 0 {
+			t.Errorf("sent %d incomplete inboxes", inboxes)
+		}
+		if cause := c.closing.Load(); cause == nil || cause.reason != closeConversationsFailed {
+			t.Errorf("closing = %v, want it to ask again", cause)
+		}
+	})
+}
+
+// newBusyClient is connected to a store that delivers a message after each of the
+// first times that convos are read.
+func newBusyClient(t *testing.T, busy int) (*PopSocket, *Client, *busyStore) {
+	t.Helper()
+	logger, _ := newTestLogger()
+	store := &busyStore{}
+	p := &PopSocket{logger: logger, MessageService: NewMessageService(store), clients: map[int32]map[string]client{}}
+	c := newClient(t.Context(), "conn", nil)
+	c.UserID = 1
+	p.clients[1] = map[string]client{"conn": c}
+	store.after = func(n int) {
+		if n > busy {
+			return
+		}
+		m := textMessage(1, strconv.Itoa(n))
+		m.From = 2
+		store.mu.Lock()
+		store.saved = append(store.saved, m)
+		store.mu.Unlock()
+		p.processRegularMessage(toWireFormat(m), m)
+	}
+	return p, c, store
 }
 
 // savedStore waits between saving a message and delivering it.

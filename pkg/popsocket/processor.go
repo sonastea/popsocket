@@ -274,14 +274,17 @@ func (p *PopSocket) connect(ctx context.Context, client client) {
 	}
 }
 
+// maxConvosRetryDelay is the longest to wait before getting convos again, when a
+// message came in while they were read.
+const maxConvosRetryDelay = 250 * time.Millisecond
+
 // conversations calls to the message store to retrieve the user's convos.
 func (p *PopSocket) conversations(ctx context.Context, client client) {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 
-	const attempts = 10
 	var err error
-	for attempt := 1; attempt <= attempts; attempt++ {
+	for attempt := 1; err == nil; attempt++ {
 		delivered := p.delivered(client.ID()).Load()
 		var encoded []byte
 		if encoded, err = p.encodedConvos(ctx, client.ID()); err != nil {
@@ -292,8 +295,7 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 		// they were read. One that is about to arrive would show twice. Get them
 		// again in both cases. Nothing is delivered while holding the lock.
 		p.mu.Lock()
-		current := attempt == attempts ||
-			p.delivered(client.ID()).Load() == delivered && p.savingFor(client.ID()).Load() == 0
+		current := p.delivered(client.ID()).Load() == delivered && p.savingFor(client.ID()).Load() == 0
 		if current {
 			p.enqueue(client, encoded)
 		}
@@ -301,17 +303,19 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 		if current {
 			return
 		}
-		time.Sleep(time.Duration(attempt) * 5 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			err = fmt.Errorf("messages kept coming in: %w", ctx.Err())
+		case <-time.After(min(time.Duration(attempt)*5*time.Millisecond, maxConvosRetryDelay)):
+		}
 	}
 
-	if err != nil {
-		p.clientLogger(client).LogAttrs(ctx, failureLevel(err, slog.LevelError), "conversations load failed", ErrorAttr(err))
-		p.noteClosing(ctx, client, closeConversationsFailed, nil)
-		// Without a response the client would keep waiting, it asks again when
-		// it reconnects.
-		if conn := client.Conn(); conn != nil {
-			go func() { _ = conn.Close(websocket.StatusTryAgainLater, "Unable to get conversations.") }()
-		}
+	p.clientLogger(client).LogAttrs(ctx, failureLevel(err, slog.LevelError), "conversations load failed", ErrorAttr(err))
+	p.noteClosing(ctx, client, closeConversationsFailed, nil)
+	// Without a response the client would keep waiting, it asks again when
+	// it reconnects.
+	if conn := client.Conn(); conn != nil {
+		go func() { _ = conn.Close(websocket.StatusTryAgainLater, "Unable to get conversations.") }()
 	}
 }
 
