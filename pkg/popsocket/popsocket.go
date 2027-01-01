@@ -2,8 +2,10 @@ package popsocket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -70,13 +72,15 @@ type PopSocket struct {
 	Valkey valkey.Client
 	MessageService
 	SessionMiddleware
-	httpServer *http.Server
-	logger     *slog.Logger
-	broadcast  chan []byte
-	clients    map[int32]map[string]client
-	limits     *limits
-	register   chan *Client
-	unregister chan *Client
+	// sweepOutage is only used by sweepOnce.
+	sweepOutage outage
+	httpServer  *http.Server
+	logger      *slog.Logger
+	broadcast   chan []byte
+	clients     map[int32]map[string]client
+	limits      *limits
+	register    chan *Client
+	unregister  chan *Client
 	// done is closed when nothing manages the connections anymore.
 	done <-chan struct{}
 	// uncleared has the users whose cached convos still have to be removed.
@@ -126,7 +130,7 @@ func New(valkey valkey.Client, opts ...option) (*PopSocket, error) {
 			IdleTimeout:  idleTimeout,
 			Handler:      http.NewServeMux(),
 		},
-		logger: newLogger(),
+		logger: Logger(),
 		Valkey: valkey,
 	}
 
@@ -218,7 +222,7 @@ func (p *PopSocket) Start(ctx context.Context) error {
 	serverErrors := make(chan error, 1)
 
 	go func() {
-		p.logger.Info(fmt.Sprintf("Starting PopSocket server on %v", p.httpServer.Addr))
+		p.log().LogAttrs(ctx, slog.LevelInfo, "server starting", serverAttrs(p.httpServer.Addr)...)
 		if err := p.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			serverErrors <- err
 		}
@@ -228,7 +232,7 @@ func (p *PopSocket) Start(ctx context.Context) error {
 	case <-ctx.Done():
 		// A second signal stops it right away.
 		stop()
-		p.logger.Info("Shutting down PopSocket server...")
+		p.log().InfoContext(ctx, "server stopping")
 		shutdownCtx, cancel := context.WithTimeout(connCtx, shutdownTimeout)
 		defer cancel()
 		shutdown := make(chan error, 1)
@@ -260,6 +264,7 @@ func (p *PopSocket) closeClients(ctx context.Context) {
 					continue
 				}
 				closing[c] = struct{}{}
+				p.noteClosing(ctx, c, closeServerShutdown, nil)
 				// kpoppop reconnects after any status except a normal closure.
 				go func() { _ = c.Conn().Close(websocket.StatusGoingAway, "Server is restarting.") }()
 			}
@@ -270,7 +275,7 @@ func (p *PopSocket) closeClients(ctx context.Context) {
 		}
 		select {
 		case <-ctx.Done():
-			p.LogWarn("Shut down before everyone disconnected", "users", remaining)
+			p.log().LogAttrs(ctx, slog.LevelWarn, "shutdown timed out", slog.Int(connectedUsersKey, remaining))
 			return
 		case <-ticker.C:
 		}
@@ -279,22 +284,22 @@ func (p *PopSocket) closeClients(ctx context.Context) {
 
 // LogDebug logs a debug message to the underlying slog logger.
 func (p *PopSocket) LogDebug(msg string, args ...any) {
-	p.logger.Debug(msg, args...)
+	p.log().Debug(msg, args...)
 }
 
 // LogError logs an error message to the underlying slog logger.
 func (p *PopSocket) LogError(msg string, args ...any) {
-	p.logger.Error(msg, args...)
+	p.log().Error(msg, args...)
 }
 
 // LogInfo logs an info message to the underlying slog logger.
 func (p *PopSocket) LogInfo(msg string, args ...any) {
-	p.logger.Info(msg, args...)
+	p.log().Info(msg, args...)
 }
 
 // LogWarn logs a warning message to the underlying slog logger.
 func (p *PopSocket) LogWarn(msg string, args ...any) {
-	p.logger.Warn(msg, args...)
+	p.log().Warn(msg, args...)
 }
 
 // totalClients returns the number of connected users, however many connections each has.
@@ -322,7 +327,7 @@ func (p *PopSocket) manageConnections(ctx context.Context) {
 			}
 			p.clients[c.ID()][c.ConnID()] = c
 			p.mu.Unlock()
-			p.LogInfo("Joined connection pool", "size", p.totalClients())
+			p.clientLogger(c).LogAttrs(ctx, slog.LevelInfo, "connection opened", slog.Int(connectedUsersKey, p.totalClients()))
 
 		case c := <-p.unregister:
 			p.mu.Lock()
@@ -335,7 +340,7 @@ func (p *PopSocket) manageConnections(ctx context.Context) {
 						p.clientCount.Add(-1)
 					}
 					p.mu.Unlock()
-					p.LogInfo("Left connection pool", "size", p.totalClients())
+					p.logClosed(ctx, c)
 					continue
 				}
 			}
@@ -350,6 +355,8 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 	userID, _ := r.Context().Value(USER_ID_KEY).(int32)
 	release, ok := p.limits.connect(userID)
 	if !ok {
+		p.log().LogAttrs(r.Context(), slog.LevelWarn, "connection rejected",
+			userIDAttr(userID), slog.String(errorTypeKey, errTooManyConnections))
 		tooManyRequests(w)
 		return
 	}
@@ -359,15 +366,16 @@ func serveWs(p *PopSocket, w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		release()
-		p.LogError("[ServeWs] ", "error", err.Error())
+		p.log().LogAttrs(r.Context(), slog.LevelWarn, "handshake rejected", userIDAttr(userID), ErrorAttr(err))
 		return
 	}
 
 	// Not the Sec-WebSocket-Key, clients can use the same one more than once.
 	client := newClient(r.Context(), uuid.NewString(), conn)
 	client.Conn().SetReadLimit(MaxMessageSize)
+	client.logger = p.clientLogger(client)
 
-	ctx, cancel := context.WithCancelCause(context.Background())
+	ctx, cancel := context.WithCancelCause(withLogger(context.Background(), client.logger))
 	client.cancel = cancel
 	client.release = release
 
@@ -405,6 +413,7 @@ func (p *PopSocket) heartbeat(ctx context.Context, client *Client, period time.D
 	_, swept := p.sessionStore.(sessionSweeper)
 	timer := time.NewTimer(period)
 	defer timer.Stop()
+	var checks outage
 
 	for {
 		select {
@@ -412,7 +421,8 @@ func (p *PopSocket) heartbeat(ctx context.Context, client *Client, period time.D
 			return
 		case <-timer.C:
 			// Before the ping, so that not responding to it doesn't avoid the check.
-			if !swept && !p.checkSession(ctx, client) {
+			if !swept && !p.checkSession(ctx, client, &checks) {
+				p.noteClosing(ctx, client, closeSessionInvalid, nil)
 				cancel(errSessionExpired)
 				return
 			}
@@ -427,32 +437,30 @@ func (p *PopSocket) heartbeat(ctx context.Context, client *Client, period time.D
 				continue
 			}
 			if err != nil {
-				p.LogInfo("Ping error", "clientID", client.ID(), "connID", client.ConnID(), "error", err)
+				if ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
+					p.noteClosing(ctx, client, closePingFailed, err)
+				}
 				// Without a handshake, there is likely nobody to respond to it.
 				_ = client.conn.CloseNow()
 				return
 			}
 
-			// Structured args instead of fmt.Sprintf so nothing is formatted
-			// when the debug level is disabled.
-			p.LogDebug("Sent heartbeat", "userID", client.ID(), "connID", client.ConnID())
+			p.clientLogger(client).DebugContext(ctx, "heartbeat answered")
 			timer.Reset(period)
 		}
 	}
 }
 
 // checkSession reports whether the client can stay connected.
-func (p *PopSocket) checkSession(ctx context.Context, client *Client) bool {
+func (p *PopSocket) checkSession(ctx context.Context, client *Client, checks *outage) bool {
 	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	valid, err := p.sessionStore.IsValid(ctx, client.SID, client.ID())
 	if err != nil {
 		// Try again on the next heartbeat.
-		p.LogError("Error checking session", "error", err)
+		checks.failed(ctx, p.clientLogger(client), "session check failed", err)
 		return true
 	}
-	if !valid {
-		p.LogInfo("Session expired or user banned", "clientID", client.ID(), "connID", client.ConnID())
-	}
+	checks.recovered(ctx, p.clientLogger(client), "session check recovered")
 	return valid
 }

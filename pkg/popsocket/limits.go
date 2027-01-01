@@ -68,7 +68,7 @@ func (p *PopSocket) throttle(ctx context.Context, limiter *rateLimiter[int32], c
 	}
 	if c, ok := client.(*Client); ok && !c.throttled {
 		c.throttled = true // Once is enough to know who it is.
-		p.LogWarn("Slowing down client", "clientID", client.ID(), "connID", client.ConnID())
+		p.clientLogger(client).WarnContext(ctx, "client throttled")
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()

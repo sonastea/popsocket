@@ -1,12 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -68,6 +73,87 @@ func TestLoadLimitInbox(t *testing.T) {
 	t.Setenv("SESSION_SECRET_KEY", "test-secret")
 	if err := Run(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "LIMIT_INBOX") {
 		t.Errorf("Run = %v, want an error about LIMIT_INBOX", err)
+	}
+}
+
+func TestLoadLogger(t *testing.T) {
+	for _, tt := range []struct {
+		format, level string
+		want          slog.Level
+		pretty        bool
+	}{
+		{"", "", slog.LevelInfo, false},
+		{"json", "debug", slog.LevelDebug, false},
+		{"pretty", "info", slog.LevelInfo, true},
+		{"", "warn", slog.LevelWarn, false},
+		{"pretty", "error", slog.LevelError, true},
+	} {
+		t.Setenv("LOG_FORMAT", tt.format)
+		t.Setenv("LOG_LEVEL", tt.level)
+		var buf bytes.Buffer
+		logger, err := loadLogger(&buf)
+		if err != nil {
+			t.Errorf("%q, %q: %v", tt.format, tt.level, err)
+			continue
+		}
+		if !logger.Enabled(t.Context(), tt.want) || logger.Enabled(t.Context(), tt.want-1) {
+			t.Errorf("%q, %q: level isn't %v", tt.format, tt.level, tt.want)
+		}
+		logger.Error("test")
+		if got := !json.Valid(buf.Bytes()); got != tt.pretty {
+			t.Errorf("%q: logged %q", tt.format, &buf)
+		}
+	}
+
+	for _, tt := range []struct{ key, value string }{
+		{"LOG_FORMAT", "text"}, {"LOG_FORMAT", "JSON"}, {"LOG_LEVEL", "verbose"}, {"LOG_LEVEL", "info+1"},
+	} {
+		t.Run(tt.key+"="+tt.value, func(t *testing.T) {
+			t.Setenv("LOG_FORMAT", "")
+			t.Setenv("LOG_LEVEL", "")
+			t.Setenv(tt.key, tt.value)
+			if _, err := loadLogger(io.Discard); err == nil || !strings.Contains(err.Error(), tt.key) {
+				t.Errorf("loadLogger = %v, want an error about %s", err, tt.key)
+			}
+		})
+	}
+}
+
+// Anything that stops it from starting is a single event too.
+func TestStartupFailureIsLogged(t *testing.T) {
+	if os.Getenv("POPSOCKET_TEST_MAIN") != "" {
+		main()
+		return
+	}
+	for name, tt := range map[string]struct {
+		env  string
+		want string
+	}{
+		"format": {"LOG_FORMAT=xml", "LOG_FORMAT"},
+		"level":  {"LOG_LEVEL=all", "LOG_LEVEL"},
+		"valkey": {"REDIS_URL=redis://:PRIVATE@127.0.0.1:1", "failed to create valkey client"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestStartupFailureIsLogged$")
+			cmd.Env = append(os.Environ(), "POPSOCKET_TEST_MAIN=1", "LOG_FORMAT=", "LOG_LEVEL=", tt.env)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			var exit *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("exited with %v, want status 1", err)
+			}
+			var event map[string]any
+			if err := json.Unmarshal(stderr.Bytes(), &event); err != nil {
+				t.Fatalf("logged %q, want one JSON object: %v", &stderr, err)
+			}
+			text, _ := event["error.message"].(string)
+			if event["msg"] != "server failed" || event["level"] != "ERROR" || event["service.name"] != "popsocket" || !strings.Contains(text, tt.want) {
+				t.Errorf("logged %s", &stderr)
+			}
+			if strings.Contains(stderr.String(), "PRIVATE") {
+				t.Errorf("logged a secret: %s", &stderr)
+			}
+		})
 	}
 }
 

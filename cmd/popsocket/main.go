@@ -3,7 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"log"
+	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strconv"
@@ -86,12 +87,35 @@ func Run(ctx context.Context, valkey valkey.Client, opts ...runOption) error {
 		return fmt.Errorf("failed to setup PopSocket routes: %w", err)
 	}
 
-	if err := ps.Start(ctx); err != nil {
-		ps.LogError(fmt.Sprintf("Server error: %v", err))
-		return err
+	return ps.Start(ctx)
+}
+
+// loadLogger returns a logger with LOG_FORMAT and LOG_LEVEL, which are json and
+// info by default.
+func loadLogger(w io.Writer) (*slog.Logger, error) {
+	format := popsocket.LogFormatJSON
+	switch value := os.Getenv("LOG_FORMAT"); value {
+	case "", "json":
+	case "pretty":
+		format = popsocket.LogFormatPretty
+	default:
+		return nil, fmt.Errorf("LOG_FORMAT has to be json or pretty, not %q", value)
 	}
 
-	return nil
+	level := slog.LevelInfo
+	switch value := os.Getenv("LOG_LEVEL"); value {
+	case "", "info":
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	default:
+		return nil, fmt.Errorf("LOG_LEVEL has to be debug, info, warn or error, not %q", value)
+	}
+
+	return popsocket.NewLogger(w, format, level), nil
 }
 
 // loadLimitInbox reports whether LIMIT_INBOX is set, which is off by default.
@@ -126,15 +150,24 @@ func validateDatabaseSchema(ctx context.Context, database db.DB) error {
 }
 
 func main() {
-	ctx := context.Background()
+	if err := start(context.Background()); err != nil {
+		popsocket.Logger().Error("server failed", popsocket.ErrorAttr(err))
+		os.Exit(1)
+	}
+}
+
+// start runs the server with what it needs from the environment. The logger is
+// first, so that everything after it uses the same one.
+func start(ctx context.Context) error {
+	logger, err := loadLogger(os.Stderr)
+	if err != nil {
+		return err
+	}
+	popsocket.SetLogger(logger)
 
 	valkey, err := popsocket.NewValkeyClient()
 	if err != nil {
-		log.Fatalf("Failed to create valkey client: %v", err)
+		return fmt.Errorf("failed to create valkey client: %w", err)
 	}
-
-	if err := Run(ctx, valkey); err != nil {
-		log.Fatalln(err)
-		os.Exit(1)
-	}
+	return Run(ctx, valkey)
 }

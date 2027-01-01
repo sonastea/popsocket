@@ -3,7 +3,9 @@ package popsocket
 import (
 	"context"
 	"errors"
-	"fmt"
+	"io"
+	"log/slog"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -29,10 +31,15 @@ type client interface {
 }
 
 type Client struct {
-	conn      *websocket.Conn
-	send      chan []byte
-	cancel    context.CancelCauseFunc
-	release   func()
+	connectedAt time.Time
+	conn        *websocket.Conn
+	send        chan []byte
+	cancel      context.CancelCauseFunc
+	release     func()
+	// logger has the user and the connection, see clientLogger.
+	logger *slog.Logger
+	// closing is the first reason the connection has to close, which causes others.
+	closing   atomic.Pointer[closeCause]
 	DiscordID *string `json:"discordId,omitempty"`
 	connID    string
 	SID       string `json:"sid"`
@@ -83,12 +90,103 @@ func (c *Client) Send() chan []byte {
 	return c.send
 }
 
+// closeReason is why a connection closed.
+type closeReason string
+
+const (
+	closeClientClosed        closeReason = "client_closed"
+	closeClientError         closeReason = "client_error"
+	closeConnectionLost      closeReason = "connection_lost"
+	closeConversationsFailed closeReason = "conversations_failed"
+	closeMessageTooLarge     closeReason = "message_too_large"
+	closePingFailed          closeReason = "ping_failed"
+	closeProtocolError       closeReason = "protocol_error"
+	closeServerShutdown      closeReason = "server_shutdown"
+	// closeSessionInvalid is for a session that expired or doesn't exist anymore,
+	// and for a banned user.
+	closeSessionInvalid closeReason = "session_invalid"
+	closeTooSlow        closeReason = "too_slow"
+	closeWriteFailed    closeReason = "write_failed"
+)
+
+// level is Warn when the client misbehaved or was limited.
+func (r closeReason) level() slog.Level {
+	switch r {
+	case closeClientError, closeMessageTooLarge, closeProtocolError, closeTooSlow:
+		return slog.LevelWarn
+	default:
+		return slog.LevelInfo
+	}
+}
+
+// readCloseReason is for an error while reading.
+func readCloseReason(err error) closeReason {
+	switch websocket.CloseStatus(err) {
+	case -1:
+	case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
+		return closeClientClosed
+	default:
+		return closeClientError
+	}
+	if errors.Is(err, websocket.ErrMessageTooBig) {
+		return closeMessageTooLarge
+	}
+	_, isNetwork := errors.AsType[net.Error](err)
+	if isNetwork || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
+		return closeConnectionLost
+	}
+	return closeProtocolError
+}
+
+type closeCause struct {
+	err    error
+	reason closeReason
+}
+
+// noteClosing keeps why the connection is about to close, for when it has. Call it
+// before closing, only the first reason counts.
+func (p *PopSocket) noteClosing(ctx context.Context, client client, reason closeReason, err error) {
+	c, ok := client.(*Client)
+	if !ok || c.closing.Load() != nil || !c.closing.CompareAndSwap(nil, &closeCause{err, reason}) {
+		return
+	}
+	p.clientLogger(c).LogAttrs(ctx, slog.LevelDebug, "connection closing", slog.String(closeReasonKey, string(reason)))
+}
+
+// logClosed logs the only event there is for a connection that closed.
+func (p *PopSocket) logClosed(ctx context.Context, client *Client) {
+	cause := client.closing.Load()
+	if cause == nil {
+		cause = &closeCause{reason: closeConnectionLost}
+	}
+	logger, level := p.clientLogger(client), cause.reason.level()
+	if !logger.Enabled(ctx, level) {
+		return
+	}
+	attrs := make([]slog.Attr, 0, 4)
+	attrs = append(
+		attrs,
+		slog.String(closeReasonKey, string(cause.reason)),
+		slog.Int(connectedUsersKey, p.totalClients()),
+	)
+	if !client.connectedAt.IsZero() {
+		attrs = append(attrs, slog.Int64(connDurationKey, time.Since(client.connectedAt).Milliseconds()))
+	}
+	if code := websocket.CloseStatus(cause.err); code != -1 {
+		attrs = append(attrs, slog.Int(closeCodeKey, int(code)))
+	} else if cause.err != nil {
+		attrs = append(attrs, ErrorAttr(cause.err))
+	}
+	logger.LogAttrs(ctx, level, "connection closed", attrs...)
+}
+
 // newClient returns an instance of Client with the corresponding user metadata.
 func newClient(ctx context.Context, connKey string, conn *websocket.Conn) *Client {
 	client := &Client{
-		send:   make(chan []byte, sendQueueSize),
-		conn:   conn,
-		connID: connKey,
+		send:        make(chan []byte, sendQueueSize),
+		conn:        conn,
+		connID:      connKey,
+		connectedAt: time.Now(),
 	}
 
 	if userID, ok := ctx.Value(USER_ID_KEY).(int32); ok {
@@ -121,7 +219,7 @@ func (p *PopSocket) enqueue(client client, message []byte) {
 		}
 	}
 
-	p.LogWarn("Disconnecting client that can't keep up", "clientID", client.ID(), "connID", client.ConnID())
+	p.noteClosing(context.Background(), client, closeTooSlow, nil)
 	if conn := client.Conn(); conn != nil {
 		// In the background, because closing can take a while.
 		go func() { _ = conn.CloseNow() }()
@@ -152,10 +250,10 @@ func (p *PopSocket) offer(client client, message []byte) {
 func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel context.CancelCauseFunc) {
 	defer func() {
 		cancel(nil)
-		p.LogInfo(fmt.Sprintf("Disconnected, context done for conn %s: client %d.", client.connID, client.ID()))
 		select {
 		case p.unregister <- client:
 		case <-p.done:
+			p.logClosed(ctx, client)
 		}
 		if client.release != nil {
 			client.release()
@@ -172,24 +270,21 @@ func (p *PopSocket) messageReceiver(ctx context.Context, client *Client, cancel 
 		_, message, err := client.Conn().Read(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
-				p.LogInfo("Context was canceled, exiting messageReceiver.", "cause", context.Cause(ctx))
+				reason := closeConnectionLost
+				if errors.Is(context.Cause(ctx), errSessionExpired) {
+					reason = closeSessionInvalid
+				}
+				p.noteClosing(ctx, client, reason, nil)
 				return
 			}
 
-			closeStatus := websocket.CloseStatus(err)
-			switch {
-			case closeStatus == websocket.StatusNormalClosure || closeStatus == websocket.StatusGoingAway:
-				return
-
-			case closeStatus != -1:
-				p.LogWarn(fmt.Sprintf("WebSocket closed for client %v, err: %+v", client.ID(), err))
-				_ = client.Conn().Close(websocket.StatusNormalClosure, "Receiver error or context done.")
-				return
-
+			p.noteClosing(ctx, client, readCloseReason(err), err)
+			switch websocket.CloseStatus(err) {
+			case -1, websocket.StatusNormalClosure, websocket.StatusGoingAway:
 			default:
-				p.LogWarn(fmt.Sprintf("Error reading from client %v: %v", client.ID(), err))
-				return
+				_ = client.Conn().Close(websocket.StatusNormalClosure, "Receiver error or context done.")
 			}
+			return
 		}
 
 		client.setActive()
@@ -224,7 +319,14 @@ func (p *PopSocket) messageSender(ctx context.Context, client *Client) {
 			client.setActive()
 			client.writing.Store(false)
 			if err != nil {
-				p.LogError("messageSender write error", "error", err.Error())
+				switch {
+				case ctx.Err() != nil || errors.Is(err, net.ErrClosed):
+					// It was already closing, whoever did that knows why.
+				case errors.Is(err, context.DeadlineExceeded):
+					p.noteClosing(ctx, client, closeTooSlow, err)
+				default:
+					p.noteClosing(ctx, client, closeWriteFailed, err)
+				}
 				// Ends messageReceiver too, nothing can be sent to it anymore.
 				_ = client.Conn().CloseNow()
 				return

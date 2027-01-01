@@ -1,10 +1,13 @@
 package prettylog
 
 import (
+	"bytes"
 	"context"
 	"log/slog"
 	"os"
+	"regexp"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -142,5 +145,66 @@ func TestNewHandler(t *testing.T) {
 				t.Errorf("Expected outputEmptyAttrs to be %v, got %v", tt.expectedOutputEmptyAttrs, handler.outputEmptyAttrs)
 			}
 		})
+	}
+}
+
+func TestHandleWritesOneLine(t *testing.T) {
+	t.Parallel()
+	for name, tt := range map[string]struct {
+		log     func(l *slog.Logger)
+		want    string
+		options []Option
+	}{
+		"without attributes": {func(l *slog.Logger) { l.Info("msg") }, "INFO: msg", nil},
+		"in order": {
+			func(l *slog.Logger) { l.With("z", 1).Warn("msg", "a.b", "two words", "n", 12345678) },
+			`WARN: msg z=1 a.b="two words" n=12345678`, nil,
+		},
+		"lines": {func(l *slog.Logger) { l.Info("msg", "a", "1\n2") }, `INFO: msg a="1\n2"`, nil},
+		"group": {func(l *slog.Logger) { l.WithGroup("g").Info("msg", "a", 1) }, "INFO: msg g.a=1", nil},
+		"empty": {func(l *slog.Logger) { l.Info("msg") }, "INFO: msg {}", []Option{WithOutputEmptyAttrs()}},
+		"empty after With and WithGroup": {
+			func(l *slog.Logger) { l.With(slog.Attr{}).WithGroup("g").Info("msg") },
+			"INFO: msg {}",
+			[]Option{WithOutputEmptyAttrs()},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			tt.log(slog.New(NewHandler(nil, append(tt.options, WithDestinationWriter(&buf), WithoutColor())...)))
+			timestamp := regexp.MustCompile(`^\[\d\d:\d\d:\d\d\.\d{3}\] `)
+			if got := buf.String(); !timestamp.MatchString(got) || timestamp.ReplaceAllString(got, "") != tt.want+"\n" {
+				t.Errorf("wrote %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The writer isn't safe for concurrent use, the race detector notices when it's
+// used outside of the mutex. Derived handlers share it.
+func TestHandleConcurrently(t *testing.T) {
+	t.Parallel()
+	var buf bytes.Buffer
+	logger := slog.New(NewHandler(nil, WithDestinationWriter(&buf), WithoutColor()))
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			for range 50 {
+				logger.With("i", i).Info("msg")
+			}
+		})
+	}
+	wg.Wait()
+	line := regexp.MustCompile(`^\[[\d:.]+\] INFO: msg i=\d+\n$`)
+	lines := 0
+	for got := range strings.Lines(buf.String()) {
+		lines++
+		if !line.MatchString(got) {
+			t.Fatalf("wrote %q", got)
+		}
+	}
+	if lines != 1000 {
+		t.Errorf("wrote %d lines, want 1000", lines)
 	}
 }

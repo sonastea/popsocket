@@ -75,6 +75,9 @@ func TestFloodIsSlowedDownWithoutLosingMessages(t *testing.T) {
 		if lines := len(splitLines(logs.String())); lines != len(tabs) {
 			t.Errorf("logged %d times, want once for each tab", lines)
 		}
+		if got := strings.Count(logs.String(), `msg="client throttled"`); got != len(tabs) {
+			t.Errorf("logged %d times that it's throttled, want once for each tab", got)
+		}
 		cancel()
 		if p.throttle(ctx, limits.messages, tabs[0]) {
 			t.Error("kept waiting for a client that isn't allowed anymore")

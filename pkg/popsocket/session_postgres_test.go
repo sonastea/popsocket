@@ -54,7 +54,7 @@ func TestSessionStorePostgres(t *testing.T) {
 	if id, err := store.UserFromDiscordID(ctx, "discord-of-2"); err != nil || id != 2 {
 		t.Errorf("UserFromDiscordID() = %d, %v, want user 2", id, err)
 	}
-	if id, err := store.UserFromDiscordID(ctx, "unregistered"); err == nil {
-		t.Errorf("UserFromDiscordID() = %d for a Discord user without an account", id)
+	if id, err := store.UserFromDiscordID(ctx, "unregistered"); !isMissingSession(err) {
+		t.Errorf("UserFromDiscordID() = %d, %v for a Discord user without an account", id, err)
 	}
 }

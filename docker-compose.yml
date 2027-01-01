@@ -21,6 +21,9 @@ services:
       # Only the latest 50 messages of each conversation. Turn it on once kpoppop
       # gets older ones when scrolling up
       - LIMIT_INBOX=${LIMIT_INBOX:-false}
+      # json for the OpenTelemetry Collector, or pretty. And debug, info, warn or error
+      - LOG_FORMAT=${LOG_FORMAT:-json}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
     logging:
       driver: json-file
       options:

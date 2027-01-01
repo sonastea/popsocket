@@ -3,6 +3,7 @@ package popsocket
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -52,6 +53,8 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		// Before any query. The session id is signed, so it can't be made up to
 		// avoid the limit or to use up the one of somebody else.
 		if !sm.connects.allow(sid, time.Now()) {
+			// Debug, nothing limits how many of these there are.
+			Logger().LogAttrs(r.Context(), slog.LevelDebug, "connection rejected", slog.String(errorTypeKey, errRateLimited))
 			tooManyRequests(w)
 			return
 		}
@@ -59,6 +62,7 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 		ctx := r.Context()
 		session, err := sm.sessionStore.Find(ctx, sid)
 		if err != nil {
+			logSessionFailure(ctx, "session lookup failed", err)
 			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
 			return
 		}
@@ -72,12 +76,24 @@ func (sm *SessionMiddleware) ValidateCookie(next http.HandlerFunc) http.HandlerF
 
 		// Rejects banned users, their session can still exist.
 		if valid, err := sm.sessionStore.IsValid(ctx, sid, userID); err != nil || !valid {
+			if err != nil {
+				logSessionFailure(ctx, "session validation failed", err, userIDAttr(userID))
+			}
 			http.Error(w, SESSION_UNAUTHORIZED, http.StatusUnauthorized)
 			return
 		}
 
 		next(w, r.WithContext(ctx))
 	}
+}
+
+// logSessionFailure makes failures visible that are a 401 for the client, like a
+// missing or expired session. Those aren't logged.
+func logSessionFailure(ctx context.Context, msg string, err error, attrs ...slog.Attr) {
+	if isMissingSession(err) {
+		return
+	}
+	Logger().LogAttrs(ctx, failureLevel(err, slog.LevelError), msg, append(attrs, ErrorAttr(err))...)
 }
 
 func tooManyRequests(w http.ResponseWriter) {
@@ -96,6 +112,8 @@ func (sm *SessionMiddleware) bindToContext(ctx context.Context, session Session,
 		if err == nil {
 			ctx = context.WithValue(ctx, USER_ID_KEY, userID)
 			ctx = context.WithValue(ctx, DISCORD_ID_KEY, discordID)
+		} else {
+			logSessionFailure(ctx, "discord user lookup failed", err)
 		}
 	}
 

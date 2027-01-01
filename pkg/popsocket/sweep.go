@@ -70,11 +70,12 @@ func (p *PopSocket) sweepOnce(ctx context.Context, store sessionSweeper) {
 	invalid, err := store.invalidSessions(ctx, refs)
 	if err != nil {
 		// Nobody is disconnected for it, the next sweep tries again.
-		p.LogError("Error checking sessions", "error", err)
+		p.sweepOutage.failed(ctx, p.log(), "session sweep failed", err)
 		return
 	}
+	p.sweepOutage.recovered(ctx, p.log(), "session sweep recovered")
 	for _, i := range invalid {
-		p.LogInfo("Session expired or user banned", "clientID", clients[i].ID(), "connID", clients[i].ConnID())
+		p.noteClosing(ctx, clients[i], closeSessionInvalid, nil)
 		clients[i].cancel(errSessionExpired)
 	}
 }

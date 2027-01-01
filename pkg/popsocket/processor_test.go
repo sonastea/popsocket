@@ -87,7 +87,7 @@ func TestParseMessage(t *testing.T) {
 }
 
 func TestHandleMessages(t *testing.T) {
-	t.Run("Expect PARSE ERROR early return", func(t *testing.T) {
+	t.Run("Expect early return for an invalid message", func(t *testing.T) {
 		logger, buf := newTestLogger()
 		p := &PopSocket{
 			logger: logger,
@@ -95,8 +95,8 @@ func TestHandleMessages(t *testing.T) {
 
 		invalidMsg := []byte("invalid protobuf message")
 		p.handleMessages(context.Background(), &Client{}, invalidMsg)
-		if !strings.Contains(buf.String(), "[PARSE ERROR]") {
-			t.Fatalf("Expected '[PARSE ERROR]' in logged message, got %s", buf.String())
+		if got := buf.String(); !strings.Contains(got, `msg="message rejected"`) || !strings.Contains(got, "error.type=malformed") {
+			t.Fatalf("Expected the message to be rejected as malformed, got %s", got)
 		}
 	})
 }

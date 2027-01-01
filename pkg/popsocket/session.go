@@ -46,6 +46,16 @@ const (
 	SESSION_MISSING_COOKIE = "missing session cookie in request headers"
 )
 
+// These are normal. Any other error from a SessionStore is a failure.
+var (
+	errNoSession  = errors.New(SESSION_UNAUTHORIZED)
+	errOldSession = errors.New(SESSION_EXPIRED)
+)
+
+func isMissingSession(err error) bool {
+	return errors.Is(err, errNoSession) || errors.Is(err, errOldSession)
+}
+
 // NewSessionStore creates a new instance of sessionStore.
 func NewSessionStore(db db.DB) *sessionStore {
 	return &sessionStore{db: db}
@@ -61,22 +71,19 @@ func (ss *sessionStore) Find(ctx context.Context, sid string) (Session, error) {
 	err := ss.db.QueryRow(ctx, query, sid).Scan(&session.SID, &jsonData, &session.ExpiresAt)
 	if err != nil {
 		if db.IsNoRows(err) {
-			// A missing session is expected for stale or invalid cookies,
-			// not a server fault worth logging at error level.
-			return Session{}, errors.New(SESSION_UNAUTHORIZED)
+			// A missing session is expected for stale or invalid cookies.
+			return Session{}, errNoSession
 		}
-		Logger().Error(fmt.Sprintf("%+v", err))
 		return Session{}, err
 	}
 
 	if time.Now().After(session.ExpiresAt) {
-		return Session{}, errors.New(SESSION_EXPIRED)
+		return Session{}, errOldSession
 	}
 
 	err = json.Unmarshal(jsonData, &session.Data)
 	if err != nil {
-		Logger().Error(fmt.Sprintf("SessionStore.Find Unmarshal Error: %s", err.Error()))
-		return Session{}, errors.New(SESSION_ERROR)
+		return Session{}, fmt.Errorf("%s: %w", SESSION_ERROR, err)
 	}
 
 	return session, nil
@@ -95,7 +102,6 @@ func (ss *sessionStore) IsValid(ctx context.Context, sid string, userID int32) (
 		if db.IsNoRows(err) {
 			return false, nil // Consider a missing session or user as invalid.
 		}
-		Logger().Debug(fmt.Sprintf("%+v", err))
 		return false, err
 	}
 
@@ -135,13 +141,16 @@ func (ss *sessionStore) invalidSessions(ctx context.Context, refs []sessionRef) 
 // Every client has a local account with kpopppop regardless of the user's login method.
 // Therefore, we use client.ID() because their userID should always be present.
 func (ss *sessionStore) UserFromDiscordID(ctx context.Context, discordID string) (int32, error) {
-	var userID int32
+	var userID *int32 // There isn't always an account for it.
 	query := `SELECT "userId" FROM "DiscordUser" WHERE "discordId" = $1`
 
 	err := ss.db.QueryRow(ctx, query, discordID).Scan(&userID)
-	if err != nil {
-		return 0, errors.New(SESSION_UNAUTHORIZED)
+	if err != nil && !db.IsNoRows(err) {
+		return 0, err
+	}
+	if err != nil || userID == nil {
+		return 0, errNoSession
 	}
 
-	return userID, nil
+	return *userID, nil
 }

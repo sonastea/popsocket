@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/coder/websocket"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
+	"github.com/sonastea/popsocket/pkg/db"
 	"github.com/valkey-io/valkey-go"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
@@ -47,8 +49,7 @@ func (p *PopSocket) handleMessages(ctx context.Context, client client, recv []by
 
 	parsed, err := parseMessage(recv)
 	if err != nil {
-		// Without what it says, messages are private.
-		p.LogError("[PARSE ERROR] "+err.Error(), "clientID", client.ID(), "length", len(recv))
+		p.logRejected(ctx, client, errMalformed, slog.Int(messageSizeKey, len(recv)))
 		return
 	}
 
@@ -76,7 +77,7 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	// be those of an event, and a backspace is the first byte of one.
 	parsed.Message.ProtoReflect().SetUnknown(nil)
 	if strings.ContainsRune(parsed.Message.GetContent(), '\b') {
-		p.LogWarn("Rejected message that can look like an event", "clientID", client.ID())
+		p.logRejected(ctx, client, errLooksLikeEvent)
 		return
 	}
 
@@ -97,12 +98,49 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	// Also after an error, it can still have been saved.
 	p.delConvosCache(ctx, parsed.Message.To, parsed.Message.From)
 	if err != nil {
-		p.LogError("Problem saving message: " + err.Error())
+		if errorType := saveRejection(err); errorType != "" {
+			p.logRejected(ctx, client, errorType)
+			return
+		}
+		p.clientLogger(client).LogAttrs(ctx, slog.LevelError, "message save failed", ErrorAttr(err))
 		return
 	}
 
 	// Not in the background, or messages could arrive in another order.
-	p.processRegularMessage(toWireFormat(m), m)
+	p.processRegularMessage(p.toWireFormat(ctx, client, m), m)
+}
+
+// logRejected is for a message that isn't handled because of what's in it. Never
+// with what it says, messages are private.
+func (p *PopSocket) logRejected(ctx context.Context, client client, errorType string, attrs ...slog.Attr) {
+	p.clientLogger(client).LogAttrs(ctx, slog.LevelWarn, "message rejected",
+		append(attrs, slog.String(errorTypeKey, errorType))...)
+}
+
+// saveRejection returns the error.type when a message can't be saved because of
+// the client, and nothing when it's a failure of the server.
+func saveRejection(err error) string {
+	switch {
+	case errors.Is(err, ErrNotInConversation):
+		return errNotInConversation
+	case db.IsForeignKeyViolation(err):
+		return errUnknownRecipient
+	case isInvalidValue(err):
+		return errInvalidValue
+	default:
+		return ""
+	}
+}
+
+// toWireFormat simply serializes the ipc messages to wire-format in []byte.
+func (p *PopSocket) toWireFormat(ctx context.Context, client client, msg proto.Message) []byte {
+	b, err := proto.Marshal(msg)
+	if err != nil {
+		p.clientLogger(client).LogAttrs(ctx, slog.LevelError, "message encode failed", ErrorAttr(err))
+		return nil
+	}
+
+	return b
 }
 
 func parseMessage(recv []byte) (*ParsedMessage, error) {
@@ -162,7 +200,7 @@ func sanitizeCreatedAt(message *ipc.Message) {
 func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *ipc.EventMessage) {
 	switch m.Event {
 	case ipc.EventType_CONNECT:
-		p.connect(client)
+		p.connect(ctx, client)
 	case ipc.EventType_CONVERSATIONS:
 		if p.limits != nil && !p.throttle(ctx, p.limits.convos, client) {
 			return
@@ -179,7 +217,7 @@ func (p *PopSocket) processEventMessage(ctx context.Context, client client, m *i
 			p.typing(ctx, client, req)
 		}
 	default:
-		p.LogWarn("[UNHANDLED EventMessage]", "event", m.Event.String())
+		p.logRejected(ctx, client, errUnsupportedEvent, slog.Any(eventTypeKey, eventTypeValue(m.Event)))
 	}
 }
 
@@ -221,7 +259,7 @@ func (p *PopSocket) writeEventMessage(client client, msg *ipc.EventMessage) erro
 }
 
 // connect is the initial check a client properly connected to the websocket server as a user.
-func (p *PopSocket) connect(client client) {
+func (p *PopSocket) connect(ctx context.Context, client client) {
 	message := &ipc.EventMessage{
 		Event: ipc.EventType_CONNECT,
 		Content: &ipc.EventMessage_RespConnect{RespConnect: &ipc.ContentConnectResponse{
@@ -230,7 +268,7 @@ func (p *PopSocket) connect(client client) {
 	}
 
 	if err := p.writeEventMessage(client, message); err != nil {
-		p.LogError("connect", "WriteError", err.Error())
+		p.clientLogger(client).LogAttrs(ctx, slog.LevelError, "connect response failed", ErrorAttr(err))
 	}
 }
 
@@ -265,7 +303,8 @@ func (p *PopSocket) conversations(ctx context.Context, client client) {
 	}
 
 	if err != nil {
-		p.LogError("Error getting client's conversations", "clientID", client.ID(), "error", err)
+		p.clientLogger(client).LogAttrs(ctx, failureLevel(err, slog.LevelError), "conversations load failed", ErrorAttr(err))
+		p.noteClosing(ctx, client, closeConversationsFailed, nil)
 		// Without a response the client would keep waiting, it asks again when
 		// it reconnects.
 		if conn := client.Conn(); conn != nil {
@@ -353,8 +392,13 @@ func (p *PopSocket) delConvosCache(ctx context.Context, to_id int32, from_id int
 	}
 	for i, result := range p.Valkey.DoMulti(ctx, cmds...) {
 		if err := result.Error(); err != nil {
-			p.LogError("Error clearing cached convos", "error", err)
-			p.clearConvosLater([]int32{to_id, from_id}[i])
+			userID := []int32{to_id, from_id}[i]
+			logger, ok := loggerFrom(ctx)
+			if !ok {
+				logger = p.log().With(userIDAttr(userID))
+			}
+			logger.LogAttrs(ctx, slog.LevelWarn, "conversations cache clear failed", ErrorAttr(err))
+			p.clearConvosLater(userID)
 		}
 	}
 }
@@ -391,7 +435,11 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 	result, lastSeen, err := p.messageStore.UpdateAsRead(readCtx, m)
 	p.delConvosCache(ctx, m.To, m.From)
 	if err != nil {
-		p.LogWarn("Error marking messages as read", "clientID", client.ID(), "error", err)
+		level := slog.LevelError
+		if isInvalidValue(err) {
+			level = slog.LevelWarn
+		}
+		p.clientLogger(client).LogAttrs(ctx, level, "mark as read failed", ErrorAttr(err))
 		return
 	}
 
@@ -404,7 +452,7 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 
 	// All tabs show how many are unread. Conversations that were read before this
 	// have to be read again, like for a message.
-	encoded := toWireFormat(message)
+	encoded := p.toWireFormat(ctx, client, message)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	p.delivered(client.ID()).Add(1)
@@ -417,7 +465,7 @@ func (p *PopSocket) read(ctx context.Context, client client, m *ipc.ContentMarkA
 	if lastSeen == 0 || m.From == client.ID() {
 		return
 	}
-	seen := toWireFormat(&ipc.EventMessage{
+	seen := p.toWireFormat(ctx, client, &ipc.EventMessage{
 		Event: ipc.EventType_SEEN,
 		Content: &ipc.EventMessage_Seen{
 			Seen: &ipc.ContentSeen{Convid: m.Convid, By: client.ID(), LastId: lastSeen},
@@ -449,14 +497,14 @@ func (p *PopSocket) typing(ctx context.Context, client client, req *ipc.ContentT
 	defer cancel()
 	ok, err := p.messageStore.InConversation(queryCtx, req.Convid, from, req.To)
 	if err != nil {
-		p.LogWarn("Error checking who is typing", "clientID", from, "error", err)
+		p.clientLogger(client).LogAttrs(ctx, failureLevel(err, slog.LevelWarn), "typing check failed", ErrorAttr(err))
 		return
 	}
 	if !ok {
 		return
 	}
 
-	encoded := toWireFormat(&ipc.EventMessage{
+	encoded := p.toWireFormat(ctx, client, &ipc.EventMessage{
 		Event: ipc.EventType_TYPING,
 		Content: &ipc.EventMessage_Typing{
 			Typing: &ipc.ContentTyping{Convid: req.Convid, To: req.To, From: from, Typing: req.Typing},

@@ -3,7 +3,6 @@ package prettylog
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -53,29 +52,6 @@ func colorizer(colorCode int, v string) string {
 	return fmt.Sprintf("\033[%sm%s%s", strconv.Itoa(colorCode), v, reset)
 }
 
-// computeAttrs invokes the Handle function of the nested slog.Handler to write
-// the log attributes to the *bytes.Buffer instead of the final io.Writer.
-func (h *Handler) computeAttrs(
-	ctx context.Context,
-	r slog.Record,
-) (map[string]any, error) {
-	h.mutex.Lock()
-	defer func() {
-		h.buf.Reset()
-		h.mutex.Unlock()
-	}()
-	if err := h.handler.Handle(ctx, r); err != nil {
-		return nil, fmt.Errorf("error when calling inner handler's Handle: %w", err)
-	}
-
-	var attrs map[string]any
-	err := json.Unmarshal(h.buf.Bytes(), &attrs)
-	if err != nil {
-		return nil, fmt.Errorf("error when unmarshaling inner handler's Handle result: %w", err)
-	}
-	return attrs, nil
-}
-
 // suppressDefaults creates a wrapper function to suppress default
 // attributes (e.g., time, level, message) from the log output.
 func suppressDefaults(
@@ -108,7 +84,7 @@ func new(handlerOptions *slog.HandlerOptions, options ...Option) *Handler {
 	buf := &bytes.Buffer{}
 	handler := &Handler{
 		buf: buf,
-		handler: slog.NewJSONHandler(buf, &slog.HandlerOptions{
+		handler: slog.NewTextHandler(buf, &slog.HandlerOptions{
 			Level:       handlerOptions.Level,
 			AddSource:   handlerOptions.AddSource,
 			ReplaceAttr: suppressDefaults(handlerOptions.ReplaceAttr),
@@ -131,12 +107,20 @@ func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
 
 // WithAttrs returns a new Handler with additional attributes.
 func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &Handler{handler: h.handler.WithAttrs(attrs), buf: h.buf, r: h.r, mutex: h.mutex, writer: h.writer, colorize: h.colorize}
+	return h.with(h.handler.WithAttrs(attrs))
 }
 
 // WithGroup returns a new Handler within a new group.
 func (h *Handler) WithGroup(name string) slog.Handler {
-	return &Handler{handler: h.handler.WithGroup(name), buf: h.buf, r: h.r, mutex: h.mutex, writer: h.writer, colorize: h.colorize}
+	return h.with(h.handler.WithGroup(name))
+}
+
+// with returns a copy with another nested handler. It shares the buffer, and the
+// mutex for it.
+func (h *Handler) with(handler slog.Handler) *Handler {
+	c := *h
+	c.handler = handler
+	return &c
 }
 
 // Handle processes a slog.Record and writes formatted output to the configured writer.
@@ -198,42 +182,30 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 		msg = colorize(white, msgAttr.Value.String())
 	}
 
-	attrs, err := h.computeAttrs(ctx, r)
-	if err != nil {
-		return err
+	// Also for writing, or lines could be mixed up.
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	h.buf.Reset()
+	// The nested handler writes the attributes as key=value.
+	if err := h.handler.Handle(ctx, r); err != nil {
+		return fmt.Errorf("error when calling inner handler's Handle: %w", err)
+	}
+	attrs := strings.TrimSuffix(h.buf.String(), "\n")
+	if attrs == "" && h.outputEmptyAttrs {
+		attrs = "{}"
+	}
+	if attrs != "" {
+		attrs = colorize(darkGray, attrs)
 	}
 
-	var attrsAsBytes []byte
-	if h.outputEmptyAttrs || len(attrs) > 0 {
-		attrsAsBytes, err = json.MarshalIndent(attrs, "", "  ")
-		if err != nil {
-			return fmt.Errorf("error when marshaling attrs: %w", err)
+	parts := make([]string, 0, 4)
+	for _, part := range []string{timestamp, level, msg, attrs} {
+		if part != "" {
+			parts = append(parts, part)
 		}
 	}
-
-	out := strings.Builder{}
-	if len(timestamp) > 0 {
-		out.WriteString(timestamp)
-		out.WriteString(" ")
-	}
-	if len(level) > 0 {
-		out.WriteString(level)
-		out.WriteString(" ")
-	}
-	if len(msg) > 0 {
-		out.WriteString(msg)
-		out.WriteString(" ")
-	}
-	if len(attrsAsBytes) > 0 {
-		out.WriteString(colorize(darkGray, string(attrsAsBytes)))
-	}
-
-	_, err = io.WriteString(h.writer, out.String()+"\n")
-	if err != nil {
-		return err
-	}
-
-	return nil
+	_, err := io.WriteString(h.writer, strings.Join(parts, " ")+"\n")
+	return err
 }
 
 // NewHandler creates a new Handler instance with predefined options.

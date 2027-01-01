@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"time"
@@ -454,6 +455,11 @@ func (ms *messageStore) InConversation(ctx context.Context, convid string, userI
 	return found, err
 }
 
+// logCacheFailure is a warning, everything works without the cache.
+func logCacheFailure(ctx context.Context, msg string, userID int32, err error) {
+	userLogger(ctx, userID).LogAttrs(ctx, failureLevel(err, slog.LevelWarn), msg, ErrorAttr(err))
+}
+
 // convosInCache retrieves encoded convos in the cache. On a miss it returns nil
 // and the lease to cache them with, which is empty when the cache isn't available.
 func (ms *messageStore) convosInCache(ctx context.Context, userID int32) (cached []byte, lease string) {
@@ -474,14 +480,14 @@ func (ms *messageStore) convosInCache(ctx context.Context, userID int32) (cached
 		return cached, ""
 	}
 	if err != nil && !valkey.IsValkeyNil(err) {
-		Logger().Error(fmt.Sprintf("Error retrieving convos in cache: %v", err))
+		logCacheFailure(ctx, "conversations cache read failed", userID, err)
 		return nil, ""
 	}
 
 	lease = uuid.NewString()
 	err = ms.cache.Do(ctx, ms.cache.B().Set().Key(convosLeaseKey(userID)).Value(lease).Ex(convosLeaseTTL).Build()).Error()
 	if err != nil {
-		Logger().Error(fmt.Sprintf("Error preparing to cache convos: %v", err))
+		logCacheFailure(ctx, "conversations cache lease failed", userID, err)
 		return nil, ""
 	}
 	return nil, lease
@@ -513,17 +519,6 @@ func (ms *messageStore) convosToCache(ctx context.Context, encoded []byte, userI
 		[]string{lease, valkey.BinaryString(encoded), strconv.Itoa(int(convosTTL.Seconds()))},
 	).Error()
 	if err != nil {
-		Logger().Error(fmt.Sprintf("Error caching convos: %v", err))
+		logCacheFailure(ctx, "conversations cache write failed", userID, err)
 	}
-}
-
-// toWireFormat simply serializes the ipc messages to wire-format in []byte.
-func toWireFormat(msg proto.Message) []byte {
-	b, err := proto.Marshal(msg)
-	if err != nil {
-		Logger().Error("[PARSE REG ERROR] " + err.Error())
-		return nil
-	}
-
-	return b
 }
