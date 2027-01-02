@@ -102,7 +102,7 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 		})
 	batch.Queue(`
 		SELECT m.id, m."convId"::text, m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf",
-			coalesce(u.displayname, u.username), u.photo, m."createdAt" < clock_timestamp() - $4::interval
+			m."clientId"::text, coalesce(u.displayname, u.username), u.photo, m."createdAt" < clock_timestamp() - $4::interval
 		FROM "Message" m
 		JOIN "User" u ON u.id = m."userId"
 		WHERE m.id > $1 AND m.id <> ALL($2::bigint[]) AND m."convId" IS NOT NULL
@@ -113,7 +113,7 @@ func (ms *messageStore) recentMessages(ctx context.Context, after int64, known [
 				var createdAt time.Time
 				var unpublished bool
 				m := &ipc.Message{}
-				if err := rows.Scan(&m.Id, &m.Convid, &m.To, &m.From, &m.Content, &createdAt, &m.FromSelf, &m.FromUser, &m.FromPhoto, &unpublished); err != nil {
+				if err := rows.Scan(&m.Id, &m.Convid, &m.To, &m.From, &m.Content, &createdAt, &m.FromSelf, &m.ClientId, &m.FromUser, &m.FromPhoto, &unpublished); err != nil {
 					return err
 				}
 				m.CreatedAt = createdAt.UTC().Format(createdAtFormat)

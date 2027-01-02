@@ -6,7 +6,8 @@ Valkey are a group. Instances can start and stop at any time.
 
 They all need the same:
 
-- `DATABASE_URL`, the database of kpoppop. popsocket doesn't add anything to its schema
+- `DATABASE_URL`, the database of kpoppop. popsocket doesn't add anything to its schema,
+  so the migrations of kpoppop go first: `Message` has to have `clientId`
 - `REDIS_URL`
 - `SESSION_SECRET_KEY`
 
@@ -87,6 +88,13 @@ both users get their inbox again. The same happens when a message and that it wa
 overtake each other. It can be in the wrong place for a moment until then, mostly while
 Valkey is down. Rarely, a tab that was opened while the earlier message was being saved
 keeps it there until its inbox loads again. Sorting in kpoppop would solve both.
+
+### Sending again
+
+Whoever sends a message and doesn't hear that it was saved can send it again with the
+same `client_id`, to any instance. It's only saved once, also when the first one is still
+being saved: there can't be two with the same `userId` and `clientId`. Only the
+connection that sent it again gets an answer, which is the message as it was saved.
 
 ## When something is down
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/google/uuid"
 	ipc "github.com/sonastea/kpoppop-grpc/ipc/go"
 	"github.com/sonastea/popsocket/pkg/db"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -87,6 +88,16 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 		return
 	}
 
+	// Somebody else gets it too, so it can't be anything else.
+	if clientID := parsed.Message.ClientId; clientID != nil {
+		id, err := uuid.Parse(*clientID)
+		if err != nil {
+			p.logRejected(ctx, client, errInvalidValue)
+			return
+		}
+		parsed.Message.ClientId = new(id.String())
+	}
+
 	to, from := p.savingFor(parsed.Message.To), p.savingFor(client.ID())
 	to.Add(1)
 	from.Add(1)
@@ -99,6 +110,11 @@ func (p *PopSocket) handleRegularMessage(ctx context.Context, client client, par
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), saveTimeout)
 	defer cancel()
 	m, err := p.messageStore.Save(saveCtx, parsed.Message)
+	if errors.Is(err, ErrAlreadySaved) {
+		// Only for who is still waiting to hear it. Others got it the first time.
+		p.enqueue(client, p.toWireFormat(ctx, client, m))
+		return
+	}
 	if errorType := saveRejection(err); errorType != "" {
 		p.logRejected(ctx, client, errorType)
 		return

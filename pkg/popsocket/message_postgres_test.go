@@ -145,8 +145,10 @@ func newSavePostgres(tb testing.TB) (*pgxpool.Pool, *saveQueryCounts) {
 			"fromSelf" boolean NOT NULL DEFAULT false,
 			"userId" integer NOT NULL REFERENCES "User"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
 			"recipientId" integer NOT NULL REFERENCES "User"(id) ON DELETE RESTRICT ON UPDATE CASCADE,
-			read boolean NOT NULL DEFAULT false
+			read boolean NOT NULL DEFAULT false,
+			"clientId" uuid
 		);
+		CREATE UNIQUE INDEX ON "Message" ("userId", "clientId");
 		CREATE INDEX ON "Message" ("recipientId", read);
 		CREATE INDEX ON "Message" ("convId", "createdAt");
 		CREATE FUNCTION test_convid(name text) RETURNS uuid LANGUAGE sql IMMUTABLE AS 'SELECT md5(name)::uuid';

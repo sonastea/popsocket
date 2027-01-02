@@ -7,7 +7,7 @@ require (
 	github.com/coder/websocket v1.8.14
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.9.2
-	github.com/sonastea/kpoppop-grpc/ipc/go v1.0.0-alpha.16
+	github.com/sonastea/kpoppop-grpc/ipc/go v1.0.0-alpha.17
 	github.com/valkey-io/valkey-go v1.0.74
 	google.golang.org/protobuf v1.36.12
 )

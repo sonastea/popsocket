@@ -18,7 +18,10 @@ import (
 
 type MessageStore interface {
 	Convos(ctx context.Context, user_id int32) (*ipc.ContentConversationsResponse, error)
+	// Save returns ErrAlreadySaved and the earlier message when the sender already
+	// has one with this client id.
 	Save(ctx context.Context, msg *ipc.Message) (*ipc.Message, error)
+	// UpdateAsRead is for messages up to LastId, or all of them when that's 0.
 	UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAsRead) (*ipc.ContentMarkAsReadResponse, ReadUpdate, error)
 	// InConversation reports whether both users are in the conversation.
 	InConversation(ctx context.Context, convid string, userID, otherID int32) (bool, error)
@@ -51,6 +54,10 @@ const inboxMessages = 50
 
 // ErrNotInConversation is returned when either user isn't in the conversation.
 var ErrNotInConversation = errors.New("sender or recipient isn't in the conversation")
+
+// ErrAlreadySaved is returned when somebody sends a message again that was saved the
+// first time, which they didn't hear about.
+var ErrAlreadySaved = errors.New("message was already saved")
 
 // NewMessageService creates a new instance of MessageService.
 func NewMessageService(store MessageStore) MessageService {
@@ -147,7 +154,8 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		limit = new(inboxMessages)
 	}
 	batch.Queue(`
-		SELECT m."convId", m.id, m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf", m.read
+		SELECT m."convId", m.id, m."recipientId", m."userId", m.content, m."createdAt", m."fromSelf", m.read,
+			CASE WHEN m."userId" = $1 THEN m."clientId"::text END
 		FROM "_ConversationToUser" me
 		JOIN "Conversation" c ON c.id = me."A"
 		CROSS JOIN LATERAL (
@@ -201,9 +209,10 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		last      *queriedConvo
 		msg       ipc.Message
 		content   pgtype.Text
+		clientID  pgtype.Text
 		createdAt time.Time
 	)
-	row := []any{nil, &msg.Id, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read}
+	row := []any{nil, &msg.Id, &msg.To, &msg.From, &content, &createdAt, &msg.FromSelf, &msg.Read, &clientID}
 	for rows.Next() {
 		if err := rows.Scan(row...); err != nil {
 			return nil, fmt.Errorf("scanning message: %w", err)
@@ -221,6 +230,10 @@ func (ms *messageStore) queryConvos(ctx context.Context, userID int32) ([]byte, 
 		msg.Content = nil
 		if content.Valid {
 			msg.Content = &content.String
+		}
+		msg.ClientId = nil
+		if clientID.Valid {
+			msg.ClientId = &clientID.String
 		}
 		msg.CreatedAt = createdAt.Format(time.RFC3339)
 
@@ -340,7 +353,7 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 		return nil, err
 	}
 	if !saved {
-		return nil, ErrNotInConversation
+		return ms.savedBefore(ctx, msg)
 	}
 
 	if !msg.FromSelf {
@@ -354,8 +367,38 @@ func (ms *messageStore) Save(ctx context.Context, msg *ipc.Message) (*ipc.Messag
 	return msg, nil
 }
 
+// savedBefore is for a message that wasn't inserted. Not in the same batch, as nearly
+// all of them are. It sees everything that the insert had to wait for.
+func (ms *messageStore) savedBefore(ctx context.Context, msg *ipc.Message) (*ipc.Message, error) {
+	if msg.ClientId == nil {
+		return nil, ErrNotInConversation
+	}
+	var createdAt time.Time
+	saved := &ipc.Message{From: msg.From, ClientId: msg.ClientId}
+	err := ms.db.QueryRow(ctx, `
+		SELECT m.id, m."convId"::text, m."recipientId", m.content, m."createdAt", m."fromSelf",
+			coalesce(u.displayname, u.username), u.photo
+		FROM "Message" m
+		JOIN "User" u ON u.id = m."userId"
+		WHERE m."userId" = $1 AND m."clientId" = $2::uuid AND m."convId" IS NOT NULL`,
+		msg.From, msg.ClientId).
+		Scan(&saved.Id, &saved.Convid, &saved.To, &saved.Content, &createdAt, &saved.FromSelf, &saved.FromUser, &saved.FromPhoto)
+	if db.IsNoRows(err) {
+		return nil, ErrNotInConversation
+	}
+	if err != nil {
+		return nil, fmt.Errorf("finding the message that was saved before: %w", err)
+	}
+	saved.CreatedAt = createdAt.UTC().Format(createdAtFormat)
+	if saved.FromSelf { // The same as what Save returns.
+		saved.FromUser, saved.FromPhoto = nil, nil
+	}
+	return saved, ErrAlreadySaved
+}
+
 // queueMessage is for a message with a convid, and returns the query that inserts
-// it. That doesn't have a row when one of them isn't in the conversation.
+// it. That doesn't have a row when one of them isn't in the conversation, or when the
+// sender already has one with this client id.
 func queueMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
 	// Waits for anyone else creating it. Statements after this one see theirs.
 	batch.Queue(`INSERT INTO "Conversation" (convid) VALUES ($1)
@@ -380,14 +423,15 @@ func queueMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
 		ON CONFLICT DO NOTHING`, msg.Convid, msg.From, msg.To)
 
 	return batch.Queue(
-		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-		SELECT c.convid, $2::int, $3::int, $4::text, `+savedAt+`, $5::boolean, $6::boolean
+		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read, "clientId")
+		SELECT c.convid, $2::int, $3::int, $4::text, `+savedAt+`, $5::boolean, $6::boolean, $7::uuid
 		FROM "Conversation" c
 		JOIN "_ConversationToUser" sender ON sender."A" = c.id AND sender."B" = $3::int
 		JOIN "_ConversationToUser" recipient ON recipient."A" = c.id AND recipient."B" = $2::int
 		WHERE c.convid = $1
+		ON CONFLICT ("userId", "clientId") DO NOTHING
 		RETURNING id, "convId"::text, "createdAt"`,
-		msg.Convid, msg.To, msg.From, msg.Content, msg.FromSelf, msg.Read,
+		msg.Convid, msg.To, msg.From, msg.Content, msg.FromSelf, msg.Read, msg.ClientId,
 	)
 }
 
@@ -411,12 +455,13 @@ func queueFirstMessage(batch *pgx.Batch, msg *ipc.Message) *pgx.QueuedQuery {
 		SELECT created.id, member.id FROM created, (SELECT $1::int UNION SELECT $2::int) AS member(id)`,
 		msg.From, msg.To, uuid.NewString())
 	return batch.Queue(
-		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read)
-		SELECT existing.convid, $2::int, $1::int, $3::text, `+savedAt+`, $4::boolean, $5::boolean
+		`INSERT INTO "Message" ("convId", "recipientId", "userId", content, "createdAt", "fromSelf", read, "clientId")
+		SELECT existing.convid, $2::int, $1::int, $3::text, `+savedAt+`, $4::boolean, $5::boolean, $6::uuid
 		FROM (`+between+`) AS existing
 		ORDER BY existing.id LIMIT 1
+		ON CONFLICT ("userId", "clientId") DO NOTHING
 		RETURNING id, "convId"::text, "createdAt"`,
-		msg.From, msg.To, msg.Content, msg.FromSelf, msg.Read,
+		msg.From, msg.To, msg.Content, msg.FromSelf, msg.Read, msg.ClientId,
 	)
 }
 
@@ -428,26 +473,36 @@ func (ms *messageStore) UpdateAsRead(ctx context.Context, msg *ipc.ContentMarkAs
       UPDATE "Message"
       SET read = true
       WHERE "convId" = $1 AND "recipientId" = $2 AND "userId" = $3 AND read = false
+        AND ($4::bigint = 0 OR id <= $4::bigint)
       RETURNING id
     )
     SELECT
       coalesce(max(id) FILTER (
         WHERE NOT EXISTS (SELECT FROM "User" WHERE id IN ($2, $3) AND NOT "showSeen")
       ), 0),
-      coalesce(max(id), 0)
+      coalesce(max(id), 0),
+      -- Counted like in the inbox. It doesn't see what was just updated.
+      (SELECT count(*) FROM "Message"
+        WHERE $4::bigint <> 0 AND id > $4::bigint
+          AND "convId" = $1 AND "recipientId" = $2 AND read = false AND "fromSelf" = false)
     FROM updated
   `
 
-	var update ReadUpdate
-	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From).Scan(&update.LastSeen, &update.LastRead); err != nil {
+	var (
+		update ReadUpdate
+		unread int32
+	)
+	if err := ms.db.QueryRow(ctx, query, msg.Convid, msg.To, msg.From, msg.LastId).
+		Scan(&update.LastSeen, &update.LastRead, &unread); err != nil {
 		return &ipc.ContentMarkAsReadResponse{}, ReadUpdate{}, err
 	}
 
 	return &ipc.ContentMarkAsReadResponse{
 		Convid: msg.Convid,
-		Unread: 0,
+		Unread: unread,
 		To:     msg.To,
 		Read:   true,
+		LastId: msg.LastId,
 	}, update, nil
 }
 
